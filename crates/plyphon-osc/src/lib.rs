@@ -2507,11 +2507,11 @@ impl OscDispatcher {
     ///
     /// `sine1`/`sine2`/`sine3`/`cheby` are computed control-side into a fresh buffer and installed via
     /// the `/b_alloc` swap path (so no engine round-trip, and the old buffer trashes off-thread);
-    /// `copy` reads a live source buffer, so it routes to the engine. Flags: `normalize`(1) supported;
-    /// `wavetable`(2) packs the fill into scsynth's `(a, b)` wavetable format for `Osc`/`COsc`/`VOsc`
-    /// (the buffer's frames hold `frames / 2` logical samples); `clear`(4) is implicit - the dispatcher
-    /// has no copy of the current samples, so it always generates fresh (a documented deviation from
-    /// scsynth's accumulate-when-unset). Non-mono buffers are rejected.
+    /// `copy` reads a live source buffer, so it routes to the engine. The `normalize`(1) and
+    /// `wavetable`(2) flags follow scsynth's fills (see [`bgen::fill`]); `clear`(4) is implicit - the
+    /// dispatcher has no copy of the current samples, so it always generates fresh (a documented
+    /// deviation from scsynth's accumulate-when-unset). A non-mono buffer is left as it is, as
+    /// scsynth's fills return without writing.
     fn b_gen(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
         let bufnum = int_arg(
             args.first()
@@ -2543,44 +2543,24 @@ impl OscDispatcher {
         if gen_name == "copy" {
             return self.b_gen_copy(controller, bufnum, gen_args, completion);
         }
+        if !bgen::GENS.contains(&gen_name.as_str()) {
+            self.fail("/b_gen", "unsupported gen");
+            return Ok(());
+        }
         if info.num_channels != 1 {
-            self.fail("/b_gen", "b_gen requires a mono buffer");
+            self.run_completion_bytes(controller, completion);
+            self.done("/b_gen", bufnum);
+            return Ok(());
+        }
+        // scsynth's wavetable fills write `frames / 2` pairs and run past the end of an odd table.
+        if flags & bgen::WAVETABLE != 0 && !info.num_frames.is_multiple_of(2) {
+            self.fail("/b_gen", "wavetable mode needs an even frame count");
             return Ok(());
         }
 
-        // Wavetable mode (flag 2) packs the fill into scsynth's `(a, b)` format, so the buffer's
-        // `num_frames` floats encode `num_frames / 2` logical samples: generate that many, then pack.
-        let wavetable = flags & 2 != 0;
-        let table_len = if wavetable {
-            if !info.num_frames.is_multiple_of(2) {
-                self.fail("/b_gen", "wavetable mode needs an even frame count");
-                return Ok(());
-            }
-            info.num_frames / 2
-        } else {
-            info.num_frames
-        };
-
         let floats: Vec<f32> = gen_args.iter().map(float_arg).collect::<Result<_, _>>()?;
-        let mut samples = vec![0.0f32; table_len];
-        match gen_name.as_str() {
-            "sine1" => bgen::sine1(&mut samples, &floats),
-            "sine2" => bgen::sine2(&mut samples, &to_pairs(&floats)),
-            "sine3" => bgen::sine3(&mut samples, &to_triples(&floats)),
-            "cheby" => bgen::cheby(&mut samples, &floats),
-            _ => {
-                self.fail("/b_gen", "unsupported gen");
-                return Ok(());
-            }
-        }
-        if flags & 1 != 0 {
-            bgen::normalize(&mut samples);
-        }
-        let data = if wavetable {
-            plyphon_dsp::wavetable::to_wavetable(&samples)
-        } else {
-            samples
-        };
+        let mut data = vec![0.0f32; info.num_frames];
+        bgen::fill(&gen_name, flags, &mut data, &floats);
         let buffer = Box::new(Buffer::from_interleaved(data, 1, info.sample_rate));
         controller
             .buffer_set(bufnum as usize, buffer)
@@ -3211,16 +3191,6 @@ fn format_g14(value: f64) -> String {
     }
     let sign = if exp < 0 { '-' } else { '+' };
     alloc::format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
-}
-
-/// Group a flat float list into `(freq, amp)` pairs for `/b_gen sine2` (a trailing odd value drops).
-fn to_pairs(floats: &[f32]) -> Vec<(f32, f32)> {
-    floats.chunks_exact(2).map(|c| (c[0], c[1])).collect()
-}
-
-/// Group a flat float list into `(freq, amp, phase)` triples for `/b_gen sine3`.
-fn to_triples(floats: &[f32]) -> Vec<(f32, f32, f32)> {
-    floats.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
 }
 
 #[cfg(test)]

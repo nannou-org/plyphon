@@ -1,141 +1,208 @@
-//! Buffer generators for `/b_gen` (scsynth's `sine1`/`sine2`/`sine3`/`cheby`), plus the `normalize`
-//! flag. Each is a pure function that fills a caller-provided sample slice (the dispatcher allocates a
-//! fresh buffer of the target's frame count and installs it via the `/b_alloc` swap path), so there
-//! is no engine round-trip and no I/O. `no_std`-safe: trig comes from [`plyphon_dsp::math`].
+//! Buffer generators for `/b_gen`: ports of scsynth's `cheby`, `sine1`, `sine2` and `sine3`
+//! (OscUGens.cpp), with its `normalize` and `wavetable` flags. Each fills a caller-provided mono
+//! table partial by partial, as scsynth does, so the dispatcher can install the result through the
+//! `/b_alloc` swap path. `no_std`-safe: trig comes from [`plyphon_dsp::math`].
 //!
 //! The `copy` generator is *not* here - it reads a live RT-owned buffer, so it is an engine command.
 
-use core::f32::consts::TAU;
+use core::f64::consts::{FRAC_PI_2, PI};
+use plyphon_dsp::math;
 
-use plyphon_dsp::math::sin;
+/// The generators [`fill`] provides.
+pub const GENS: [&str; 4] = ["cheby", "sine1", "sine2", "sine3"];
+/// scsynth's `flag_Normalize`.
+const NORMALIZE: i32 = 1;
+/// scsynth's `flag_Wavetable`.
+pub const WAVETABLE: i32 = 2;
 
-/// `sine1`: `amps[k]` is the amplitude of the `(k+1)`-th harmonic over one period spanning `out`.
-pub fn sine1(out: &mut [f32], amps: &[f32]) {
-    fill(out, |phase| {
-        amps.iter()
-            .enumerate()
-            .map(|(k, &amp)| amp * sin((k as f32 + 1.0) * phase))
-            .sum()
-    });
-}
-
-/// `sine2`: `(freq, amp)` pairs - `freq` in cycles over the table.
-pub fn sine2(out: &mut [f32], pairs: &[(f32, f32)]) {
-    fill(out, |phase| {
-        pairs
-            .iter()
-            .map(|&(freq, amp)| amp * sin(freq * phase))
-            .sum()
-    });
-}
-
-/// `sine3`: `(freq, amp, phase)` triples - `freq` in cycles over the table, `phase` in radians.
-pub fn sine3(out: &mut [f32], triples: &[(f32, f32, f32)]) {
-    fill(out, |phase| {
-        triples
-            .iter()
-            .map(|&(freq, amp, ph)| amp * sin(freq * phase + ph))
-            .sum()
-    });
-}
-
-/// `cheby`: a waveshaper transfer function `sum_k coeffs[k] * T_{k+1}(x)` over `x` in `[-1, 1]`
-/// mapped across the table (`coeffs[0]` multiplies `T1`). Evaluated by the Chebyshev recurrence.
-pub fn cheby(out: &mut [f32], coeffs: &[f32]) {
-    let n = out.len();
-    for (i, sample) in out.iter_mut().enumerate() {
-        let x = if n <= 1 {
-            -1.0
-        } else {
-            2.0 * i as f32 / (n as f32 - 1.0) - 1.0
-        };
-        let (mut t_prev, mut t_cur) = (1.0f32, x); // T0, T1
-        let mut acc = 0.0;
-        for &c in coeffs {
-            acc += c * t_cur;
-            let t_next = 2.0 * x * t_cur - t_prev;
-            t_prev = t_cur;
-            t_cur = t_next;
+/// scsynth's `ChebyFill`, `SineFill1`, `SineFill2` and `SineFill3`: add each partial `args` names
+/// into `data`, then normalize, as `flags` asks. Any generator outside [`GENS`] writes nothing.
+///
+/// A value missing from the last `sine2` pair or `sine3` triple reads `0`, as scsynth's
+/// `sc_msg_iter::getf` does.
+pub fn fill(name: &str, flags: i32, data: &mut [f32], args: &[f32]) {
+    let wavetable = flags & WAVETABLE != 0;
+    let at = |group: &[f32], i: usize| group.get(i).copied().unwrap_or(0.0) as f64;
+    match name {
+        "cheby" => {
+            for (k, &amp) in args.iter().enumerate() {
+                add_chebyshev(data, wavetable, (k + 1) as f64, amp as f64);
+            }
         }
-        *sample = acc;
+        "sine1" => {
+            for (k, &amp) in args.iter().enumerate() {
+                add_partial(data, wavetable, (k + 1) as f64, amp as f64, 0.0);
+            }
+        }
+        "sine2" => {
+            for pair in args.chunks(2) {
+                add_partial(data, wavetable, at(pair, 0), at(pair, 1), 0.0);
+            }
+        }
+        "sine3" => {
+            for triple in args.chunks(3) {
+                add_partial(data, wavetable, at(triple, 0), at(triple, 1), at(triple, 2));
+            }
+        }
+        _ => return,
+    }
+    if flags & NORMALIZE != 0 {
+        normalize(data, wavetable);
     }
 }
 
-/// Scale `out` so its peak magnitude is exactly 1.0 (scsynth's `normalize` flag). No-op if silent.
-pub fn normalize(out: &mut [f32]) {
-    let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-    if peak > 0.0 {
-        let scale = 1.0 / peak;
-        for v in out.iter_mut() {
-            *v *= scale;
-        }
-    }
-}
-
-/// Fill `out` from `f`, called with the base phase `2*pi*i/N` of each sample.
-fn fill(out: &mut [f32], f: impl Fn(f32) -> f32) {
-    let n = out.len();
-    if n == 0 {
+/// `add_partial`, or `add_wpartial` when `wavetable`: add `amp * sin(phase)` running `partial`
+/// cycles over the table.
+fn add_partial(data: &mut [f32], wavetable: bool, partial: f64, amp: f64, mut phase: f64) {
+    if amp == 0.0 {
         return;
     }
-    for (i, sample) in out.iter_mut().enumerate() {
-        *sample = f(TAU * i as f32 / n as f32);
+    if wavetable {
+        let w = partial * 2.0 * PI / (data.len() >> 1) as f64;
+        let mut cur = amp * math::sin(phase);
+        phase += w;
+        for pair in data.as_chunks_mut::<2>().0 {
+            let next = amp * math::sin(phase);
+            add_pair(pair, cur, next);
+            cur = next;
+            phase += w;
+        }
+    } else {
+        let w = partial * 2.0 * PI / data.len() as f64;
+        for sample in data {
+            *sample = (*sample as f64 + amp * math::sin(phase)) as f32;
+            phase += w;
+        }
+    }
+}
+
+/// `add_chebyshev`, or `add_wchebyshev` when `wavetable`: add `amp * T_partial(x)` for `x` from
+/// `-1` in steps of `2 / size`, offset so that `x = 0` adds nothing.
+fn add_chebyshev(data: &mut [f32], wavetable: bool, partial: f64, amp: f64) {
+    if amp == 0.0 {
+        return;
+    }
+    let offset = -amp * math::cos(partial * FRAC_PI_2);
+    let value = |x: f64| amp * math::cos(partial * math::acos(x)) + offset;
+    let mut phase = -1.0;
+    if wavetable {
+        let w = 2.0 / (data.len() >> 1) as f64;
+        let mut cur = value(phase);
+        phase += w;
+        for pair in data.as_chunks_mut::<2>().0 {
+            let next = value(phase);
+            add_pair(pair, cur, next);
+            cur = next;
+            phase += w;
+        }
+    } else {
+        let w = 2.0 / data.len() as f64;
+        for sample in data {
+            *sample = (*sample as f64 + value(phase)) as f32;
+            phase += w;
+        }
+    }
+}
+
+/// Add one wavetable `(a, b)` pair between the values `cur` and `next`.
+fn add_pair(pair: &mut [f32; 2], cur: f64, next: f64) {
+    pair[0] = (pair[0] as f64 + (2.0 * cur - next)) as f32;
+    pair[1] = (pair[1] as f64 + (next - cur)) as f32;
+}
+
+/// `normalize_samples`, or `normalize_wsamples` when `wavetable` (whose peak is taken over each
+/// pair's `a + b`), to a peak of 1.
+fn normalize(data: &mut [f32], wavetable: bool) {
+    let peak = |maxamp: f32, absamp: f32| if absamp > maxamp { absamp } else { maxamp };
+    let maxamp = if wavetable {
+        let pairs = data.as_chunks::<2>().0.iter();
+        pairs.map(|pair| (pair[0] + pair[1]).abs()).fold(0.0, peak)
+    } else {
+        data.iter().map(|sample| sample.abs()).fold(0.0, peak)
+    };
+    if maxamp != 0.0 && maxamp != 1.0 {
+        let ampfac = 1.0 / maxamp;
+        for sample in data {
+            *sample *= ampfac;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::fill;
 
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-5
+    /// [`fill`] on a cleared table of `size`, as bit patterns.
+    fn bits(name: &str, flags: i32, size: usize, args: &[f32]) -> Vec<u32> {
+        let mut data = vec![0.0f32; size];
+        fill(name, flags, &mut data, args);
+        data.iter().map(|s| s.to_bits()).collect()
     }
 
+    /// Each expected table is the bit pattern scsynth's own `ChebyFill`/`SineFill1..3`, compiled from
+    /// OscUGens.cpp with floating-point contraction disabled, writes into a cleared mono buffer of the
+    /// table's length.
     #[test]
-    fn sine1_single_partial_is_a_pure_sine() {
-        let mut out = [0.0f32; 16];
-        sine1(&mut out, &[1.0]);
-        for (i, &s) in out.iter().enumerate() {
-            assert!(close(s, (TAU * i as f32 / 16.0).sin()));
+    fn fills_match_scsynth() {
+        let amps = [1.0, 0.5, -0.25];
+        let cases: [(&str, i32, &[f32], &[u32]); 9] = [
+            ("cheby", 4, &amps, &CHEBY),
+            ("cheby", 5, &amps, &CHEBY_NORMALIZE),
+            ("cheby", 6, &amps, &CHEBY_WAVETABLE),
+            ("cheby", 7, &amps, &CHEBY_WAVETABLE_NORMALIZE),
+            ("sine1", 4, &[1.0, 0.5, 0.25], &SINE1),
+            ("sine1", 7, &[1.0, 0.5, 0.25], &SINE1_WAVETABLE_NORMALIZE),
+            ("sine2", 4, &[1.0, 1.0, 2.5, 0.5, 3.0], &SINE2),
+            ("sine3", 5, &[1.0, 1.0, 0.5, 2.0, 0.5], &SINE3),
+            ("sine3", 6, &[1.5, 0.8, 1.0], &SINE3_WAVETABLE),
+        ];
+        for (name, flags, args, want) in cases {
+            assert_eq!(
+                bits(name, flags, want.len(), args),
+                want,
+                "{name} flags {flags}"
+            );
         }
     }
 
-    #[test]
-    fn sine1_second_partial() {
-        let mut out = [0.0f32; 16];
-        sine1(&mut out, &[0.0, 1.0]);
-        for (i, &s) in out.iter().enumerate() {
-            assert!(close(s, (TAU * 2.0 * i as f32 / 16.0).sin()));
-        }
-    }
-
-    #[test]
-    fn normalize_makes_peak_one() {
-        let mut out = [0.0, 0.25, -0.5, 0.1];
-        normalize(&mut out);
-        let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        assert!(close(peak, 1.0));
-        // The shape is preserved (the old peak -0.5 maps to -1.0).
-        assert!(close(out[2], -1.0));
-    }
-
-    #[test]
-    fn cheby_t1_is_identity_ramp() {
-        let mut out = [0.0f32; 8];
-        cheby(&mut out, &[1.0]); // T1(x) = x over [-1, 1]
-        for (i, &s) in out.iter().enumerate() {
-            let x = 2.0 * i as f32 / 7.0 - 1.0;
-            assert!(close(s, x));
-        }
-    }
-
-    #[test]
-    fn cheby_t2_is_2x2_minus_1() {
-        let mut out = [0.0f32; 8];
-        cheby(&mut out, &[0.0, 1.0]); // T2(x) = 2x^2 - 1
-        for (i, &s) in out.iter().enumerate() {
-            let x = 2.0 * i as f32 / 7.0 - 1.0;
-            assert!(close(s, 2.0 * x * x - 1.0));
-        }
-    }
+    const CHEBY: [u32; 12] = [
+        0x3e800000, 0xbe3da12e, 0xbeda12f7, 0xbf000000, 0xbeded098, 0xbe84bda1, 0xa6000000,
+        0x3ea12f68, 0x3f284bda, 0x3f800000, 0x3fa84bdb, 0x3fc97b42,
+    ];
+    const CHEBY_NORMALIZE: [u32; 12] = [
+        0x3e22a2a3, 0xbdf0f0f0, 0xbe8a8a8b, 0xbea2a2a3, 0xbe8d8d8e, 0xbe28a8a9, 0xa5a2a2a3,
+        0x3e4ccccd, 0x3ed5d5d6, 0x3f22a2a3, 0x3f55d5d7, 0x3f800000,
+    ];
+    const CHEBY_WAVETABLE: [u32; 16] = [
+        0x3f540000, 0xbf140000, 0xbe200000, 0xbe300000, 0xbf240000, 0x3e100000, 0xbf380000,
+        0x3eb80000, 0xbef80000, 0x3ef80000, 0xbd000000, 0x3f040000, 0x3f0c0000, 0x3ee80000,
+        0x3f940000, 0x3e980000,
+    ];
+    const CHEBY_WAVETABLE_NORMALIZE: [u32; 16] = [
+        0x3f11e479, 0xbecbb2ed, 0xbddc370e, 0xbdf23c8f, 0xbee1b86e, 0x3dc6318c, 0xbefd3f50,
+        0x3e7d3f50, 0xbeaaaaab, 0x3eaaaaab, 0xbcb02c0b, 0x3eb5ad6b, 0x3ec0b02c, 0x3e9fa7ea,
+        0x3f4bb2ed, 0x3e51344d,
+    ];
+    const SINE1: [u32; 12] = [
+        0x00000000, 0x3f976cf6, 0x3fa646e1, 0x3f400000, 0x3eddb3d7, 0x3ea24c29, 0x24d3c9c7,
+        0xbea24c29, 0xbeddb3d7, 0xbf400000, 0xbfa646e1, 0xbf976cf6,
+    ];
+    const SINE1_WAVETABLE_NORMALIZE: [u32; 16] = [
+        0xbf7fffff, 0x3f7fffff, 0x3fbaa147, 0xbeea851d, 0x3f4e7778, 0xbe87740f, 0x3f0e06d2,
+        0xbe8e06d2, 0x3e8e06d2, 0xbe8e06d2, 0xbc525892, 0xbe87740f, 0xbdabd70a, 0xbeea851d,
+        0xbfffffff, 0x3f7ffffe,
+    ];
+    const SINE2: [u32; 12] = [
+        0x00000000, 0x3f7ba375, 0x3f8ed9ec, 0x3f257d86, 0x3eddb3d7, 0x3f2120fc, 0x3f000000,
+        0xbebdbe09, 0xbfa646e1, 0xbfad413d, 0xbf1db3d7, 0xbc8b915c,
+    ];
+    const SINE3: [u32; 12] = [
+        0x3eab53ae, 0x3f65f5c7, 0x3f800000, 0x3f1cce4d, 0x3d79881b, 0xbe924ef3, 0xbeab53ae,
+        0xbe96703e, 0xbeca84b1, 0xbf1cce4d, 0xbf2a562a, 0xbea32c5c,
+    ];
+    const SINE3_WAVETABLE: [u32; 16] = [
+        0x3f307c8f, 0xbc84e7c1, 0x3fbdfca6, 0xbf53cb3a, 0x3ee4aa68, 0xbf1df25b, 0xbf923bcf,
+        0x3eb5d038, 0xbfa916bb, 0x3f63860f, 0x3e068ca7, 0x3ea676fd, 0x3fb5f614, 0xbf23d202,
+        0x3f74e599, 0xbf509d75,
+    ];
 }
