@@ -440,9 +440,13 @@ impl NodeTree {
     }
 
     /// Process the whole tree for one block, walking groups head-to-tail. Paused nodes are skipped.
-    /// Any node whose synth requested a done action is recorded in `done` as `(slot index, action)`
-    /// for the caller to apply after the walk.
-    pub(crate) fn process(&mut self, block: &mut Block<'_>, done: &mut Vec<(u32, DoneAction)>) {
+    /// Any node whose synth requested a done action is recorded in `done` as `(slot index,
+    /// constructors' action, calc functions' action)` for the caller to apply after the walk.
+    pub(crate) fn process(
+        &mut self,
+        block: &mut Block<'_>,
+        done: &mut Vec<(u32, DoneAction, DoneAction)>,
+    ) {
         let root = self.root_index;
         self.process_group(root, block, done);
     }
@@ -451,7 +455,7 @@ impl NodeTree {
         &mut self,
         group_idx: u32,
         block: &mut Block<'_>,
-        done: &mut Vec<(u32, DoneAction)>,
+        done: &mut Vec<(u32, DoneAction, DoneAction)>,
     ) {
         let mut cur = match &self.slots[group_idx as usize] {
             Slot::Node(Node {
@@ -476,9 +480,9 @@ impl NodeTree {
                         ..
                     }) = &mut self.slots[idx as usize]
                 {
-                    let action = synth.process(block, *id);
-                    if action != DoneAction::Nothing {
-                        done.push((idx, action));
+                    let (ctor, calc) = synth.process(block, *id);
+                    if (ctor, calc) != (DoneAction::Nothing, DoneAction::Nothing) {
+                        done.push((idx, ctor, calc));
                     }
                 }
             }
@@ -553,10 +557,16 @@ impl NodeTree {
     /// longer a live synth - an earlier done action this block may already have freed it as a
     /// neighbour. The neighbour/parent links are resolved before any free, since freeing relinks the
     /// tree; `unlink` keeps the relinking allocation-free, so the chain variants need no scratch.
+    ///
+    /// A `ctor` action came from a unit's constructor. scsynth's `Graph_FirstCalc` sets the synth's
+    /// calc function after its constructors run (SC_Graph.cpp:668-684), which undoes their `NodeEnd`
+    /// or pause of the synth itself, so only the effect on other nodes applies, and a pause of the
+    /// synth still sends its `/n_off`.
     pub(crate) fn apply_done_action(
         &mut self,
         idx: u32,
         action: DoneAction,
+        ctor: bool,
         freed: &mut Vec<FreedNode>,
         paused: &mut Vec<NodeNotify>,
     ) {
@@ -570,24 +580,22 @@ impl NodeTree {
             return;
         }
         match action {
-            DoneAction::Nothing => {}
+            DoneAction::Nothing | DoneAction::FreeSelf => {}
             DoneAction::PauseSelf => {
-                if self.pause_by_index(idx).is_some() {
-                    paused.push(self.node_info_at(idx));
+                if !ctor {
+                    self.pause_by_index(idx);
                 }
+                paused.push(self.node_info_at(idx));
             }
-            DoneAction::FreeSelf => self.free_at(idx, freed),
             DoneAction::FreeSelfAndPrev => {
                 if let Some(p) = self.node_prev(idx) {
                     self.free_at(p, freed);
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfAndNext => {
                 if let Some(n) = self.node_next(idx) {
                     self.free_at(n, freed);
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfAndFreeAllPrev => {
                 if let Some(p) = self.node_prev(idx) {
@@ -597,7 +605,6 @@ impl NodeTree {
                         self.free_at(p, freed);
                     }
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfAndFreeAllNext => {
                 if let Some(n) = self.node_next(idx) {
@@ -607,21 +614,18 @@ impl NodeTree {
                         self.free_at(n, freed);
                     }
                 }
-                self.free_at(idx, freed);
             }
             // Repeatedly free the immediate predecessor: each `free_at` relinks `idx` to the
-            // next-earlier sibling, so the loop walks to the group head, then frees self.
+            // next-earlier sibling, so the loop walks to the group head.
             DoneAction::FreeSelfToHead => {
                 while let Some(p) = self.node_prev(idx) {
                     self.free_at(p, freed);
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfToTail => {
                 while let Some(n) = self.node_next(idx) {
                     self.free_at(n, freed);
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfPausePrev => {
                 if let Some(p) = self.node_prev(idx)
@@ -629,7 +633,6 @@ impl NodeTree {
                 {
                     paused.push(self.node_info_at(p));
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfPauseNext => {
                 if let Some(n) = self.node_next(idx)
@@ -637,7 +640,6 @@ impl NodeTree {
                 {
                     paused.push(self.node_info_at(n));
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfAndDeepFreePrev => {
                 if let Some(p) = self.node_prev(idx) {
@@ -647,7 +649,6 @@ impl NodeTree {
                         self.free_at(p, freed);
                     }
                 }
-                self.free_at(idx, freed);
             }
             DoneAction::FreeSelfAndDeepFreeNext => {
                 if let Some(n) = self.node_next(idx) {
@@ -657,12 +658,22 @@ impl NodeTree {
                         self.free_at(n, freed);
                     }
                 }
-                self.free_at(idx, freed);
             }
-            // Empty the enclosing group, which frees self along with every sibling.
+            // Empty the enclosing group, which frees self along with every sibling; a constructor's
+            // request frees every sibling, head to tail.
             DoneAction::FreeAllInGroup => {
                 if let Some(parent) = self.node_parent(idx) {
-                    self.free_all_at(parent, freed);
+                    if ctor {
+                        let mut cur = self.group_links(parent).0;
+                        while let Some(node) = cur {
+                            cur = self.node_next(node);
+                            if node != idx {
+                                self.free_at(node, freed);
+                            }
+                        }
+                    } else {
+                        self.free_all_at(parent, freed);
+                    }
                 }
             }
             // Free the enclosing group and its whole subtree (self included). The root is unfreeable.
@@ -673,6 +684,16 @@ impl NodeTree {
                     self.free_at(parent, freed);
                 }
             }
+        }
+        let frees_self = !matches!(
+            action,
+            DoneAction::Nothing
+                | DoneAction::PauseSelf
+                | DoneAction::FreeAllInGroup
+                | DoneAction::FreeGroup
+        );
+        if frees_self && !ctor {
+            self.free_at(idx, freed);
         }
     }
 

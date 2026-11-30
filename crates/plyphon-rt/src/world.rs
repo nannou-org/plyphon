@@ -112,8 +112,9 @@ pub struct World {
     trace_scratch: Vec<Reply>,
     /// Cap on `/n_trace` records per block (the `trace_scratch`'s capacity), so the walk never grows it.
     trace_cap: usize,
-    /// Scratch list of `(slot index, action)` for nodes whose units requested a done action.
-    done_nodes: Vec<(u32, DoneAction)>,
+    /// Scratch list of `(slot index, constructors' action, calc functions' action)` for nodes whose
+    /// units requested a done action.
+    done_nodes: Vec<(u32, DoneAction, DoneAction)>,
     /// Scratch sink for nodes removed by a free, so freeing a whole group allocates nothing.
     freed_nodes: Vec<FreedNode>,
     /// Scratch sink for nodes paused by a done action, drained into `/n_off` notifications.
@@ -549,9 +550,11 @@ impl World {
         let mut freed = core::mem::take(&mut self.freed_nodes);
         let mut paused = core::mem::take(&mut self.paused_nodes);
         for i in 0..self.done_nodes.len() {
-            let (idx, action) = self.done_nodes[i];
+            let (idx, ctor, calc) = self.done_nodes[i];
             self.tree
-                .apply_done_action(idx, action, &mut freed, &mut paused);
+                .apply_done_action(idx, ctor, true, &mut freed, &mut paused);
+            self.tree
+                .apply_done_action(idx, calc, false, &mut freed, &mut paused);
         }
         self.drain_freed(&mut freed);
         for info in paused.drain(..) {

@@ -245,9 +245,14 @@ impl Graph {
     }
 
     /// Compute one control block for the synth with client id `node_id` (surfaced to side-effecting
-    /// units like `SendTrig`). Returns the strongest [`DoneAction`] any of its units requested.
+    /// units like `SendTrig`). Returns the strongest [`DoneAction`] its units' constructors
+    /// requested, then the strongest their calc functions requested.
     #[must_use]
-    pub(crate) fn process(&mut self, block: &mut Block<'_>, node_id: i32) -> DoneAction {
+    pub(crate) fn process(
+        &mut self,
+        block: &mut Block<'_>,
+        node_id: i32,
+    ) -> (DoneAction, DoneAction) {
         // A one-shot `/n_trace`: dump this block's per-unit I/O, then clear (scsynth's `Graph_CalcTrace`).
         let tracing = core::mem::take(&mut self.trace);
         let rgen = &mut self.rgen;
@@ -277,7 +282,7 @@ impl Graph {
         }) = carve(block.pool, &self.block, &layout, self.local_samples)
         else {
             // Unreachable: the layout's spans are contiguous and disjoint by construction.
-            return DoneAction::Nothing;
+            return Default::default();
         };
         // Audio wires and output scratch are World-shared (separate allocations), reused per graph.
         let audio = &mut *block.wire_scratch;
@@ -299,6 +304,7 @@ impl Graph {
         // The constructor pass runs on the very first tick only; tracked across ticks.
         let first_block = !self.initialized;
         self.initialized = true;
+        let mut ctor_done = DoneAction::Nothing;
         let mut done = DoneAction::Nothing;
 
         for tick in 0..num_ticks {
@@ -450,7 +456,7 @@ impl Graph {
                     );
                     let Some(spans) = carve(block.pool, &self.block, &layout, self.local_samples)
                     else {
-                        return DoneAction::Nothing;
+                        return Default::default();
                     };
                     Spans {
                         state_arena,
@@ -551,7 +557,7 @@ impl Graph {
                     scratch[..v.outputs.len()].fill(0.0);
                 }
                 // Scoped so the context's borrows of the scratch/buses/demand arena end before we publish.
-                done = done.max(if silenced {
+                let action = if silenced {
                     DoneAction::Nothing
                 } else {
                     let mut ctx = ProcessCtx {
@@ -601,7 +607,12 @@ impl Graph {
                     } else {
                         (v.process)(state, &mut ctx)
                     }
-                });
+                };
+                if construct {
+                    ctor_done = ctor_done.max(action);
+                } else {
+                    done = done.max(action);
+                }
                 if silenced || matches!(slot.as_deref(), Some(AuxSlot::Failed)) {
                     scratch[..v.outputs.len() * calc_len].fill(v.cleared_output);
                     done_flag = 1;
@@ -650,7 +661,7 @@ impl Graph {
                 ctrl[slot as usize] = 0.0;
             }
         }
-        done
+        (ctor_done, done)
     }
 
     /// Set control parameter `param` to `value`. No-op if out of range. Allocation-free (RT-safe).
