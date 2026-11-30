@@ -144,10 +144,8 @@ use plyphon_dsp::rng::Rng;
 use plyphon_dsp::wavetable::Wavetables;
 
 /// What a unit asks the engine to do with its enclosing synth when it finishes - scsynth's full set
-/// of done-action codes (0-14). The discriminant is the scsynth code, and the variants are declared
-/// in code order so the derived `Ord` lets the strongest action win when several units in one synth
-/// finish together (every code `>= 2` frees self, so the neighbour/group variants outrank a plain
-/// free, and a free outranks a pause).
+/// of done-action codes (0-15, `Unit_DoneAction`). The discriminant is the scsynth code. The engine
+/// applies every action a synth's units request, in unit order.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
 pub enum DoneAction {
     /// Keep running (no action). Code 0.
@@ -181,11 +179,13 @@ pub enum DoneAction {
     FreeAllInGroup,
     /// Free the enclosing group and every node within it (this synth included). Code 14.
     FreeGroup,
+    /// Free this synth and resume the following node. Code 15.
+    FreeSelfResumeNext,
 }
 
 impl DoneAction {
-    /// Map a scsynth done-action code to a [`DoneAction`]. Out-of-range codes (`< 0` or `> 14`) fall
-    /// back to [`FreeSelf`](DoneAction::FreeSelf), matching scsynth's "free on anything unexpected".
+    /// Map a scsynth done-action code to a [`DoneAction`]. Any other code does nothing, as
+    /// `Unit_DoneAction`'s switch has no default.
     fn from_index(code: i32) -> DoneAction {
         match code {
             0 => DoneAction::Nothing,
@@ -203,7 +203,8 @@ impl DoneAction {
             12 => DoneAction::FreeSelfAndDeepFreeNext,
             13 => DoneAction::FreeAllInGroup,
             14 => DoneAction::FreeGroup,
-            _ => DoneAction::FreeSelf,
+            15 => DoneAction::FreeSelfResumeNext,
+            _ => DoneAction::Nothing,
         }
     }
 
@@ -218,7 +219,7 @@ impl DoneAction {
         self as u32
     }
 
-    /// Decode a tag produced by [`DoneAction::to_tag`] (any out-of-range tag maps to `FreeSelf`).
+    /// Decode a tag produced by [`DoneAction::to_tag`] (any out-of-range tag maps to `Nothing`).
     pub fn from_tag(tag: u32) -> DoneAction {
         DoneAction::from_index(tag as i32)
     }
@@ -411,18 +412,20 @@ impl<'a> DoneState<'a> {
     }
 }
 
-/// What a `Free`/`Pause` unit asks the engine to do to *another* node (by id), applied after the
-/// block - the analogue of scsynth's `NodeEnd`/`NodeRun` calls from within `Free`/`Pause`.
+/// What a unit asks the engine to do to a node - scsynth's `NodeEnd`/`NodeRun` calls from within
+/// `Free`/`Pause`, and a unit's done action on its own synth.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NodeOpKind {
-    /// Free the node (scsynth's `Free`).
+    /// End the node (scsynth's `NodeEnd` from `Free`): the walk deletes it when it next reaches it.
     Free,
-    /// Set the node's run state: `false` pauses, `true` resumes (scsynth's `Pause`).
+    /// Set the node's run state: `false` pauses, `true` resumes (scsynth's `NodeRun` from `Pause`).
     Run(bool),
+    /// A done action on the enclosing synth (scsynth's `Unit_DoneAction`).
+    Done(DoneAction),
 }
 
-/// A deferred node operation a `Free`/`Pause` unit emits this block: the target node id and what to
-/// do to it. The engine applies these after the tree walk (it cannot relink the tree mid-walk).
+/// A node operation a unit emits: the target node id and what to do to it. The engine applies a
+/// synth's operations in order once its block is computed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NodeOp {
     /// The target node id.
@@ -431,16 +434,16 @@ pub struct NodeOp {
     pub kind: NodeOpKind,
 }
 
-/// A bounded, allocation-free sink for [`NodeOp`]s emitted during one control block - the by-id
-/// analogue of [`TriggerSink`]. The engine drains it after the tree walk; pushes past `capacity` are
-/// dropped so the audio thread never reallocates.
+/// A bounded, allocation-free sink for [`NodeOp`]s emitted during one synth's block - the by-id
+/// analogue of [`TriggerSink`]. The engine drains it after the synth's block; pushes past `capacity`
+/// are dropped so the audio thread never reallocates.
 pub struct NodeOpSink<'a> {
     buf: &'a mut Vec<NodeOp>,
     capacity: usize,
 }
 
 impl<'a> NodeOpSink<'a> {
-    /// Wrap `buf`, capping the block at `capacity` node ops.
+    /// Wrap `buf`, capping the synth's block at `capacity` node ops.
     pub fn new(buf: &'a mut Vec<NodeOp>, capacity: usize) -> Self {
         NodeOpSink { buf, capacity }
     }
@@ -771,14 +774,14 @@ pub struct ProcessCtx<'a> {
     pub triggers: TriggerSink<'a>,
     /// Sink for custom-path host messages a unit emits this block (`SendReply`). Most units ignore it.
     pub node_msgs: NodeMsgSink<'a>,
-    /// Number of synths running at the start of this block (`NumRunningSynths`), snapshotted before
-    /// the tree walk. Most units ignore it.
+    /// Number of live synths when this synth's block starts (`NumRunningSynths`, scsynth's
+    /// `mNumGraphs`). Most units ignore it.
     pub running_synths: usize,
     /// This block's per-unit done flags (scsynth's `mDone`): a producer marks itself done, a watcher
     /// reads a source unit's flag. Most units ignore it.
     pub done: DoneState<'a>,
-    /// Sink for node operations (`Free`/`Pause` by id) a unit emits this block, applied after the
-    /// tree walk. Most units ignore it.
+    /// Sink for node operations (`Free`/`Pause` by id) a unit emits this block, applied once the
+    /// synth's block is computed. Most units ignore it.
     pub node_ops: NodeOpSink<'a>,
     /// The synth's private feedback bus (`LocalIn`/`LocalOut`). Empty for synths with no local bus;
     /// most units ignore it.

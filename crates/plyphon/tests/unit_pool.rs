@@ -158,15 +158,19 @@ fn gverb_room_larger_than_its_maximum_is_clamped_at_start() {
 
 #[test]
 fn a_failed_allocation_marks_its_unit_done() {
-    // `ClearUnitOnMemFailed` sets the unit's done flag, so `FreeSelfWhenDone` watching it frees the
-    // synth - here a DelayN that asks for more than the unit pool holds.
+    // `ClearUnitOnMemFailed` sets the unit's done flag, so a watcher frees the synth - here a DelayN
+    // that asks for more than the unit pool holds. `FreeSelfWhenDone` would never free the synth:
+    // its constructor sees the done flag the failed constructor set, and frees (which
+    // `Graph_FirstCalc` undoes) and clears at once (TriggerUGens.cpp:2410-2433), so `FreeSelf`
+    // watches `Done` instead.
     let def = SynthDef {
         name: "watched".to_string(),
         params: vec![],
         units: vec![
             UnitSpec::new("DC", Rate::Audio, vec![c(1.0)], 1),
             UnitSpec::new("DelayN", Rate::Audio, vec![u(0), c(10.0), c(0.0)], 1),
-            UnitSpec::new("FreeSelfWhenDone", Rate::Control, vec![u(1)], 1),
+            UnitSpec::new("Done", Rate::Control, vec![u(1)], 1),
+            UnitSpec::new("FreeSelf", Rate::Control, vec![u(2)], 1),
         ],
     };
     let (mut controller, mut nrt, mut world) = engine(Options {

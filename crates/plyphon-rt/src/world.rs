@@ -24,11 +24,11 @@ use alloc::vec::Vec;
 use bytemuck::cast_slice_mut;
 use rtrb::{Consumer, Producer, PushError};
 
-use crate::command::{Command, CommandTime, Event, NodeNotify, Reply, TimedCommand, Trash};
+use crate::command::{Command, CommandTime, Event, Reply, TimedCommand, Trash};
 use crate::graph::{AuxSlots, Block, Graph, Pool};
 use crate::options::Options;
 use crate::sched::{Clock, Scheduler};
-use crate::tree::{AddAction, FreedNode, NodeTree};
+use crate::tree::{AddAction, NodeChange, NodeTree};
 use plyphon_dsp::buffer::{BufferSlot, BufferTable};
 use plyphon_dsp::bus::Buses;
 use plyphon_dsp::fft::FftTables;
@@ -37,7 +37,7 @@ use plyphon_dsp::rng::Rng;
 use plyphon_dsp::stream::StreamRecording;
 use plyphon_dsp::wavetable::Wavetables;
 use plyphon_unit::graphdef::GraphDef;
-use plyphon_unit::unit::{DoneAction, NodeMsg, NodeOp, NodeOpKind, Trigger};
+use plyphon_unit::unit::{NodeMsg, NodeOp, Trigger};
 
 /// The most values a single range getter (`/c_getn`/`/s_getn`/`/b_getn`) answers, so one oversized
 /// request cannot overflow the reply ring. scsynth similarly bounds its reply sizes.
@@ -112,13 +112,10 @@ pub struct World {
     trace_scratch: Vec<Reply>,
     /// Cap on `/n_trace` records per block (the `trace_scratch`'s capacity), so the walk never grows it.
     trace_cap: usize,
-    /// Scratch list of `(slot index, constructors' action, calc functions' action)` for nodes whose
-    /// units requested a done action.
-    done_nodes: Vec<(u32, DoneAction, DoneAction)>,
-    /// Scratch sink for nodes removed by a free, so freeing a whole group allocates nothing.
-    freed_nodes: Vec<FreedNode>,
-    /// Scratch sink for nodes paused by a done action, drained into `/n_off` notifications.
-    paused_nodes: Vec<NodeNotify>,
+    /// Scratch sink for nodes removed by a free, and for nodes the walk pauses or resumes, so freeing
+    /// a whole group allocates nothing. Twice the tree's capacity: the walk frees each node at most
+    /// once and queues run-state changes only while the sink holds fewer than the tree's capacity.
+    freed_nodes: Vec<NodeChange>,
     /// Per-block sink for `SendTrig` triggers (pre-allocated to `trigger_cap`; never reallocates),
     /// drained into the trigger ring after the tree walk.
     trigger_buf: Vec<Trigger>,
@@ -129,10 +126,10 @@ pub struct World {
     node_msg_buf: Vec<NodeMsg>,
     /// Cap on node messages per block; the sink and the ring share it. Excess is dropped.
     node_msg_cap: usize,
-    /// Per-block sink for `Free`/`Pause`-by-id node ops (pre-allocated; never reallocates), applied
-    /// to the tree after the walk.
+    /// Per-synth sink for node ops - `Free`/`Pause` by id and done actions (pre-allocated; never
+    /// reallocates), applied by the walk once each synth's block is computed.
     node_op_buf: Vec<NodeOp>,
-    /// Cap on node ops per block. Excess is dropped.
+    /// Cap on node ops per synth block. Excess is dropped.
     node_op_cap: usize,
     /// The drift-correcting OSC/NTP clock (scsynth's `mOSCbuftime` + DLL).
     clock: Clock,
@@ -169,7 +166,6 @@ impl World {
         let capacity = options.max_nodes.max(1);
         let trigger_cap = options.max_triggers;
         let node_msg_cap = options.max_node_msgs;
-        // A node op targets a node, so at most one per live node could be emitted in a block.
         let node_op_cap = capacity;
         let bs = options.block_size;
         // A `/g_queryTree` dump can emit several records per node (the node row, a synth row, and one
@@ -218,9 +214,7 @@ impl World {
             tree_scratch: Vec::with_capacity(tree_capacity),
             trace_scratch: Vec::with_capacity(tree_capacity),
             trace_cap: tree_capacity,
-            done_nodes: Vec::with_capacity(capacity),
-            freed_nodes: Vec::with_capacity(capacity),
-            paused_nodes: Vec::with_capacity(capacity),
+            freed_nodes: Vec::with_capacity(2 * capacity),
             trigger_buf: Vec::with_capacity(trigger_cap),
             trigger_cap,
             node_msg_buf: Vec::with_capacity(node_msg_cap),
@@ -337,8 +331,8 @@ impl World {
         }
     }
 
-    /// Compute one control block: drain commands, run the tree, apply done actions, silence
-    /// untouched output channels.
+    /// Compute one control block: drain commands, run the tree (which applies done actions as it
+    /// goes), silence untouched output channels.
     fn run_one_block(&mut self) {
         self.drain_commands();
         self.apply_due_scheduled();
@@ -346,13 +340,10 @@ impl World {
         // Stamp the hardware input channels live for this block (whether or not the host supplied
         // input - silence is a valid read), so `In.ar`'s touched check passes on them.
         self.buses.touch_inputs(self.buf_counter);
-        self.done_nodes.clear();
         self.trigger_buf.clear();
         self.node_msg_buf.clear();
         self.node_op_buf.clear();
         self.trace_scratch.clear();
-        // Snapshot the synth count before the walk: a synth that frees itself this block is still
-        // counted (its done action applies after the walk), matching scsynth's `mNumGraphs`.
         let running_synths = self.tree.running_synths();
         // Borrow the World's fields disjointly to assemble the per-block bundle: the pool, the shared
         // wire/output scratch, the buses/buffers, and the constants - all distinct fields, threaded
@@ -379,10 +370,12 @@ impl World {
             trace_cap: self.trace_cap,
             running_synths,
         };
-        self.tree.process(&mut block, &mut self.done_nodes);
+        let mut changes = core::mem::take(&mut self.freed_nodes);
+        changes.clear();
+        self.tree.process(&mut block, &mut changes);
         self.buses.silence_untouched_outputs(self.buf_counter);
-        self.apply_done_actions();
-        self.drain_node_ops();
+        self.drain_freed(&mut changes);
+        self.freed_nodes = changes;
         self.drain_triggers();
         self.drain_node_msgs();
         self.drain_trace();
@@ -406,33 +399,6 @@ impl World {
             self.reply(r);
         }
         self.trace_scratch = scratch;
-    }
-
-    /// Apply this block's `Free`/`Pause`-by-id node ops to the tree (after the walk, since they
-    /// relink it): free the target node, or set its run state - emitting `/n_end` or `/n_off`/`/n_on`
-    /// exactly as the equivalent `/n_free` and `/n_run` commands do. An unknown id is a no-op.
-    fn drain_node_ops(&mut self) {
-        if self.node_op_buf.is_empty() {
-            return;
-        }
-        let mut ops = core::mem::take(&mut self.node_op_buf);
-        let mut sink = core::mem::take(&mut self.freed_nodes);
-        for op in ops.drain(..) {
-            match op.kind {
-                NodeOpKind::Free => {
-                    sink.clear();
-                    self.tree.free_node(op.node, &mut sink);
-                    self.drain_freed(&mut sink);
-                }
-                NodeOpKind::Run(run) => {
-                    if let Some(id) = self.tree.set_run(op.node, run) {
-                        self.emit_run(id, run);
-                    }
-                }
-            }
-        }
-        self.freed_nodes = sink;
-        self.node_op_buf = ops;
     }
 
     /// Push this block's `SendTrig` triggers onto the trigger ring; drop any that do not fit (a `/tr`
@@ -536,32 +502,6 @@ impl World {
         }
         self.current_sample_offset = 0;
         self.current_subsample_offset = 0.0;
-    }
-
-    /// Apply the done actions collected during the tree walk. Each may free its synth (possibly with
-    /// neighbours or the enclosing group) and/or pause a node; the tree restructures into the
-    /// pre-allocated `freed_nodes`/`paused_nodes` sinks, which then drain into `/n_end`/`/n_off`
-    /// notifications off the audio thread.
-    fn apply_done_actions(&mut self) {
-        if self.done_nodes.is_empty() {
-            return;
-        }
-        // Borrow the sinks out so the tree can take them by `&mut` alongside its own `&mut self`.
-        let mut freed = core::mem::take(&mut self.freed_nodes);
-        let mut paused = core::mem::take(&mut self.paused_nodes);
-        for i in 0..self.done_nodes.len() {
-            let (idx, ctor, calc) = self.done_nodes[i];
-            self.tree
-                .apply_done_action(idx, ctor, true, &mut freed, &mut paused);
-            self.tree
-                .apply_done_action(idx, calc, false, &mut freed, &mut paused);
-        }
-        self.drain_freed(&mut freed);
-        for info in paused.drain(..) {
-            self.emit(Event::NodePaused(info));
-        }
-        self.freed_nodes = freed;
-        self.paused_nodes = paused;
     }
 
     fn drain_commands(&mut self) {
@@ -934,12 +874,8 @@ impl World {
             }
             Command::QueryTree { group, flag } => self.query_tree(group, flag, false),
             Command::DumpTree { group, flag } => self.query_tree(group, flag, true),
-            Command::TraceNode { node } => {
-                // Flag the synth for a one-block dump on the next walk (a group/unknown id is a no-op).
-                if let Some(graph) = self.tree.synth_mut(node) {
-                    graph.set_trace();
-                }
-            }
+            // A one-block dump on the next walk, of a running synth only (a group is a no-op).
+            Command::TraceNode { node } => self.tree.trace(node),
         }
     }
 
@@ -1183,14 +1119,20 @@ impl World {
         }
     }
 
-    /// Reclaim each freed graph's memory (on the audio thread) and notify each freed node
-    /// (`NodeEnded`).
-    fn drain_freed(&mut self, sink: &mut Vec<FreedNode>) {
-        for (info, graph) in sink.drain(..) {
-            if let Some(graph) = graph {
-                self.release_graph(graph);
+    /// Reclaim each freed graph's memory (on the audio thread) and notify each change in order:
+    /// `NodeEnded` for a freed node, `NodeResumed`/`NodePaused` for a run-state change.
+    fn drain_freed(&mut self, sink: &mut Vec<NodeChange>) {
+        for change in sink.drain(..) {
+            match change {
+                NodeChange::End(info, graph) => {
+                    if let Some(graph) = graph {
+                        self.release_graph(graph);
+                    }
+                    self.emit(Event::NodeEnded(info));
+                }
+                NodeChange::Run(true, info) => self.emit(Event::NodeResumed(info)),
+                NodeChange::Run(false, info) => self.emit(Event::NodePaused(info)),
             }
-            self.emit(Event::NodeEnded(info));
         }
     }
 
