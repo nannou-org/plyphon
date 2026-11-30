@@ -1,50 +1,72 @@
 //! Buffer generators for `/b_gen`: ports of scsynth's `cheby`, `sine1`, `sine2` and `sine3`
-//! (OscUGens.cpp), with its `normalize` and `wavetable` flags. Each fills a caller-provided mono
-//! table partial by partial, as scsynth does, so the dispatcher can install the result through the
-//! `/b_alloc` swap path. `no_std`-safe: trig comes from [`plyphon_dsp::math`].
-//!
-//! The `copy` generator is *not* here - it reads a live RT-owned buffer, so it is an engine command.
+//! (OscUGens.cpp). Each adds its partials to the caller's mono buffer in place.
 
+use crate::math;
 use core::f64::consts::{FRAC_PI_2, PI};
-use plyphon_dsp::math;
 
-/// The generators [`fill`] provides.
-pub const GENS: [&str; 4] = ["cheby", "sine1", "sine2", "sine3"];
+/// The harmonic generators that `/b_gen` applies to a live buffer.
+#[derive(Clone, Copy)]
+pub enum BufferGenerator {
+    Cheby,
+    Sine1,
+    Sine2,
+    Sine3,
+}
+
+impl BufferGenerator {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cheby" => Some(Self::Cheby),
+            "sine1" => Some(Self::Sine1),
+            "sine2" => Some(Self::Sine2),
+            "sine3" => Some(Self::Sine3),
+            _ => None,
+        }
+    }
+}
 /// scsynth's `flag_Normalize`.
 const NORMALIZE: i32 = 1;
 /// scsynth's `flag_Wavetable`.
-pub const WAVETABLE: i32 = 2;
+const WAVETABLE: i32 = 2;
+/// scsynth's `flag_Clear`.
+const CLEAR: i32 = 4;
 
 /// scsynth's `ChebyFill`, `SineFill1`, `SineFill2` and `SineFill3`: add each partial `args` names
-/// into `data`, then normalize, as `flags` asks. Any generator outside [`GENS`] writes nothing.
+/// into `data`. Clear before adding and normalize afterwards when requested by `flags`.
 ///
 /// A value missing from the last `sine2` pair or `sine3` triple reads `0`, as scsynth's
 /// `sc_msg_iter::getf` does.
-pub fn fill(name: &str, flags: i32, data: &mut [f32], args: &[f32]) {
+pub fn fill(generator: BufferGenerator, flags: i32, data: &mut [f32], args: &[f32]) {
     let wavetable = flags & WAVETABLE != 0;
+    if wavetable && !data.len().is_multiple_of(2) {
+        // scsynth reads or writes past an odd-length wavetable.
+        return;
+    }
+    if flags & CLEAR != 0 {
+        data.fill(0.0);
+    }
     let at = |group: &[f32], i: usize| group.get(i).copied().unwrap_or(0.0) as f64;
-    match name {
-        "cheby" => {
+    match generator {
+        BufferGenerator::Cheby => {
             for (k, &amp) in args.iter().enumerate() {
                 add_chebyshev(data, wavetable, (k + 1) as f64, amp as f64);
             }
         }
-        "sine1" => {
+        BufferGenerator::Sine1 => {
             for (k, &amp) in args.iter().enumerate() {
                 add_partial(data, wavetable, (k + 1) as f64, amp as f64, 0.0);
             }
         }
-        "sine2" => {
+        BufferGenerator::Sine2 => {
             for pair in args.chunks(2) {
                 add_partial(data, wavetable, at(pair, 0), at(pair, 1), 0.0);
             }
         }
-        "sine3" => {
+        BufferGenerator::Sine3 => {
             for triple in args.chunks(3) {
                 add_partial(data, wavetable, at(triple, 0), at(triple, 1), at(triple, 2));
             }
         }
-        _ => return,
     }
     if flags & NORMALIZE != 0 {
         normalize(data, wavetable);
@@ -130,12 +152,17 @@ fn normalize(data: &mut [f32], wavetable: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::fill;
+    use super::{BufferGenerator, fill};
 
     /// [`fill`] on a cleared table of `size`, as bit patterns.
     fn bits(name: &str, flags: i32, size: usize, args: &[f32]) -> Vec<u32> {
         let mut data = vec![0.0f32; size];
-        fill(name, flags, &mut data, args);
+        fill(
+            BufferGenerator::from_name(name).unwrap(),
+            flags,
+            &mut data,
+            args,
+        );
         data.iter().map(|s| s.to_bits()).collect()
     }
 

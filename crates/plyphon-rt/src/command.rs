@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 
 use crate::graph::AuxSlots;
 use crate::tree::AddAction;
-use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::stream::{StreamPlayback, StreamRecording};
+use plyphon_dsp::{bgen::BufferGenerator, buffer::Buffer};
 use plyphon_unit::graphdef::GraphDef;
 use plyphon_unit::unit::NodeOp;
 
@@ -215,7 +215,7 @@ pub enum Command {
         sample_rate: f64,
     },
     /// Copy `count` interleaved samples from buffer `src` (flat index `src_start`) into buffer `dst`
-    /// (flat index `dst_start`), overlap-safe (scsynth's `/b_gen "copy"`).
+    /// (flat index `dst_start`), overlap-safe.
     CopyBufferRegion {
         /// Destination buffer table index.
         dst: usize,
@@ -227,6 +227,30 @@ pub enum Command {
         src_start: usize,
         /// Number of samples to copy.
         count: usize,
+    },
+    /// Copy live frames with scsynth's `/b_gen "copy"` clipping rules.
+    GenerateBufferCopy {
+        /// Destination buffer table index.
+        dst: usize,
+        /// First destination frame, before clipping.
+        dst_start: i32,
+        /// Source buffer table index.
+        src: usize,
+        /// First source frame, before clipping.
+        src_start: i32,
+        /// Number of frames, or negative for all available frames.
+        count: i32,
+    },
+    /// Apply a harmonic generator to the live buffer at `index`.
+    GenerateBuffer {
+        /// Buffer table index.
+        index: usize,
+        /// Which scsynth generator to run.
+        generator: BufferGenerator,
+        /// Normalize, wavetable and clear flags.
+        flags: i32,
+        /// Partial parameters, allocated off the audio thread.
+        args: Box<[f32]>,
     },
     /// Splice `src`'s samples into the live buffer at `index`, starting at flat (interleaved) index
     /// `dst_start`, leaving the buffer's dimensions unchanged (scsynth's `/b_read` into an
@@ -368,6 +392,8 @@ pub struct TimedCommand {
 pub enum Trash {
     /// A freed or replaced buffer.
     Buffer(Box<Buffer>),
+    /// Parameters of a buffer generator that ran or was discarded.
+    BufferGenArgs(Box<[f32]>),
     /// A freed or replaced streaming-playback endpoint (its rings drop off the audio thread).
     Stream(Box<StreamPlayback>),
     /// A freed or replaced streaming-recording endpoint (its rings drop off the audio thread).

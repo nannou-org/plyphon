@@ -699,6 +699,34 @@ impl World {
             } => self
                 .buffers
                 .copy_region(dst, dst_start, src, src_start, count),
+            Command::GenerateBufferCopy {
+                dst,
+                dst_start,
+                src,
+                src_start,
+                count,
+            } => {
+                self.generate_buffer_copy(dst, dst_start, src, src_start, count);
+            }
+            Command::GenerateBuffer {
+                index,
+                generator,
+                flags,
+                args,
+            } => {
+                // World_GetNRTBuf (SC_World.h) resolves out-of-range indices to zero.
+                let index = if index < self.buffers.capacity() {
+                    index
+                } else {
+                    0
+                };
+                if let Some(buffer) = self.buffers.get_mut(index)
+                    && buffer.num_channels() == 1
+                {
+                    plyphon_dsp::bgen::fill(generator, flags, buffer.data_mut(), &args);
+                }
+                self.trash(Trash::BufferGenArgs(args));
+            }
             Command::WriteBufferRegion {
                 index,
                 dst_start,
@@ -1089,14 +1117,43 @@ impl World {
         }
     }
 
+    /// OscUGens.cpp's CopyBuf uses frame offsets and only copies between matching channel counts.
+    fn generate_buffer_copy(
+        &mut self,
+        dst: usize,
+        dst_start: i32,
+        src: usize,
+        src_start: i32,
+        count: i32,
+    ) {
+        let capacity = self.buffers.capacity();
+        let dst = if dst < capacity { dst } else { 0 };
+        let src = if src < capacity { src } else { 0 };
+        let (Some(to), Some(from)) = (self.buffers.get(dst), self.buffers.get(src)) else {
+            return;
+        };
+        let channels = to.num_channels();
+        let (to_frames, from_frames) = (to.num_frames(), from.num_frames());
+        if channels != from.num_channels() || to_frames == 0 || from_frames == 0 {
+            return;
+        }
+        let dst_start = (dst_start.max(0) as usize).min(to_frames - 1);
+        let src_start = (src_start.max(0) as usize).min(from_frames - 1);
+        let available = (to_frames - dst_start).min(from_frames - src_start);
+        let frames = usize::try_from(count).unwrap_or(available).min(available);
+        self.buffers.copy_region(
+            dst,
+            dst_start * channels,
+            src,
+            src_start * channels,
+            frames * channels,
+        );
+    }
+
     /// Route any heap a discarded scheduled command owns to the trash ring before the command is
     /// dropped, so clearing the scheduler (`/clearSched`) never frees a `Box` on the audio thread.
-    /// Only the buffer-installing commands - [`SetBuffer`](Command::SetBuffer),
-    /// [`CueStream`](Command::CueStream), [`CueRecording`](Command::CueRecording),
-    /// [`WriteBuffer`](Command::WriteBuffer), and [`WriteBufferRegion`](Command::WriteBufferRegion) -
-    /// and a synth creation's allocation table ([`AddSynth`](Command::AddSynth)) own such a `Box`;
-    /// every other command is flat or holds a non-final `Arc` (the Controller retains its own), so
-    /// letting it drop here is RT-safe.
+    /// Buffer commands and synth creation can carry heap allocations. Other commands are flat or
+    /// hold a non-final `Arc` (the Controller retains its own).
     fn trash_command(&mut self, command: Command) {
         match command {
             Command::SetBuffer { buffer, .. } => self.trash(Trash::Buffer(buffer)),
@@ -1104,6 +1161,7 @@ impl World {
             Command::CueRecording { recording, .. } => self.trash(Trash::Recording(recording)),
             Command::WriteBuffer { recording, .. } => self.trash(Trash::Recording(recording)),
             Command::WriteBufferRegion { src, .. } => self.trash(Trash::Buffer(src)),
+            Command::GenerateBuffer { args, .. } => self.trash(Trash::BufferGenArgs(args)),
             Command::AddSynth { aux, .. } => self.retire_aux(aux),
             Command::DefineGraphDef {
                 node_ops: Some(buf),

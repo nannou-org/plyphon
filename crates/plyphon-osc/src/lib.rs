@@ -71,7 +71,6 @@
 extern crate alloc;
 
 pub mod args;
-mod bgen;
 pub mod encode;
 pub mod score;
 
@@ -98,7 +97,6 @@ use plyphon_buffers::{
     BufFuture, BufferData, BufferSink, BufferSinkStream, BufferSource, BufferStream, DefSource,
     LoadError, ReadRegion, StreamDrainer, StreamFeeder, StreamInfo,
 };
-use plyphon_dsp::buffer::Buffer;
 use rosc::{OscMessage, OscPacket, OscTime, OscType};
 use thiserror::Error;
 
@@ -2503,91 +2501,54 @@ impl OscDispatcher {
         Ok(())
     }
 
-    /// `/b_gen <bufID> <genName> <flags> <args…> [completionMsg]`: fill a buffer from a generator.
-    ///
-    /// `sine1`/`sine2`/`sine3`/`cheby` are computed control-side into a fresh buffer and installed via
-    /// the `/b_alloc` swap path (so no engine round-trip, and the old buffer trashes off-thread);
-    /// `copy` reads a live source buffer, so it routes to the engine. The `normalize`(1) and
-    /// `wavetable`(2) flags follow scsynth's fills (see [`bgen::fill`]); `clear`(4) is implicit - the
-    /// dispatcher has no copy of the current samples, so it always generates fresh (a documented
-    /// deviation from scsynth's accumulate-when-unset). A non-mono buffer is left as it is, as
-    /// scsynth's fills return without writing.
+    /// `/b_gen <bufID> <genName> <flags> <args…>`: fill a live buffer in command order.
     fn b_gen(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let bufnum = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("b_gen expects a bufnum"))?,
-        )?;
+        let bufnum = args.first().map_or(0, b_gen_int);
         let gen_name = str_arg(
             args.get(1)
                 .ok_or(OscError::BadArguments("b_gen expects a gen name"))?,
-        )?
-        .to_string();
-        let flags = int_arg(
-            args.get(2)
-                .ok_or(OscError::BadArguments("b_gen expects flags"))?,
         )?;
-        // Gen args are everything after the flags, minus a trailing completion blob.
-        let completion = last_blob(args);
-        let gen_end = if completion.is_some() {
-            args.len() - 1
-        } else {
-            args.len()
-        };
-        let gen_args = &args[3.min(gen_end)..gen_end];
-
-        let Some(info) = self.buffers.get(&bufnum).copied() else {
-            self.fail("/b_gen", "unknown buffer");
-            return Ok(());
-        };
-
+        let gen_args = &args[2..];
         if gen_name == "copy" {
-            return self.b_gen_copy(controller, bufnum, gen_args, completion);
+            return self.b_gen_copy(controller, bufnum, gen_args);
         }
-        if !bgen::GENS.contains(&gen_name.as_str()) {
+        let Some(generator) = plyphon_dsp::bgen::BufferGenerator::from_name(gen_name) else {
             self.fail("/b_gen", "unsupported gen");
             return Ok(());
-        }
-        if info.num_channels != 1 {
-            self.run_completion_bytes(controller, completion);
-            self.done("/b_gen", bufnum);
-            return Ok(());
-        }
-        // scsynth's wavetable fills write `frames / 2` pairs and run past the end of an odd table.
-        if flags & bgen::WAVETABLE != 0 && !info.num_frames.is_multiple_of(2) {
-            self.fail("/b_gen", "wavetable mode needs an even frame count");
-            return Ok(());
-        }
+        };
 
-        let floats: Vec<f32> = gen_args.iter().map(float_arg).collect::<Result<_, _>>()?;
-        let mut data = vec![0.0f32; info.num_frames];
-        bgen::fill(&gen_name, flags, &mut data, &floats);
-        let buffer = Box::new(Buffer::from_interleaved(data, 1, info.sample_rate));
+        let flags = gen_args.first().map_or(0, b_gen_int);
+        // BufGenCmd has no completion message. A blob is a generator argument and getf reads 0.
+        let floats = gen_args
+            .iter()
+            .skip(1)
+            .map(|arg| float_arg(arg).unwrap_or(0.0))
+            .collect();
         controller
-            .buffer_set(bufnum as usize, buffer)
+            .buffer_generate(bufnum as u32 as usize, generator, flags, floats)
             .map_err(|_| OscError::QueueFull)?;
-        self.run_completion_bytes(controller, completion);
         self.done("/b_gen", bufnum);
         Ok(())
     }
 
-    /// `/b_gen <buf> "copy" <dstStart> <srcBufID> <srcStart> <numSamples>`: copy a region from a live
-    /// source buffer into the destination, on the audio thread.
+    /// `/b_gen <buf> "copy" <dstFrame> <srcBufID> <srcFrame> <numFrames>`.
     fn b_gen_copy(
         &mut self,
         controller: &mut Controller,
         bufnum: i32,
         gen_args: &[OscType],
-        completion: Option<&[u8]>,
     ) -> Result<(), OscError> {
-        let bad = || OscError::BadArguments("b_gen copy expects dstStart, srcBuf, srcStart, count");
-        let dst_start = index_arg(gen_args.first().ok_or_else(bad)?)?;
-        let src = int_arg(gen_args.get(1).ok_or_else(bad)?)? as usize;
-        let src_start = index_arg(gen_args.get(2).ok_or_else(bad)?)?;
-        let count = index_arg(gen_args.get(3).ok_or_else(bad)?)?;
+        let [dst_start, src, src_start, count] =
+            core::array::from_fn(|i| gen_args.get(i).map_or(0, b_gen_int));
         controller
-            .buffer_copy_region(bufnum as usize, dst_start, src, src_start, count)
+            .buffer_generate_copy(
+                bufnum as u32 as usize,
+                dst_start,
+                src as u32 as usize,
+                src_start,
+                count,
+            )
             .map_err(|_| OscError::QueueFull)?;
-        self.run_completion_bytes(controller, completion);
         self.done("/b_gen", bufnum);
         Ok(())
     }
@@ -2890,7 +2851,7 @@ impl OscDispatcher {
     /// wide) into the already-allocated buffer at `load.dst_frame`. Returns `true` if the splice was
     /// queued (proceed to completion + `/done`), `false` after a failure (buffer not allocated, channel
     /// mismatch, or queue full). The buffer's dimensions are unchanged; scsynth's `framesToEnd` clamp
-    /// is handled by [`Buffer::copy_from`] on the RT side.
+    /// is handled by [`plyphon_dsp::Buffer::copy_from`] on the RT side.
     fn splice_region(
         &mut self,
         controller: &mut Controller,
@@ -3165,6 +3126,15 @@ fn add_action(code: i32) -> Result<AddAction, OscError> {
         3 => Ok(AddAction::After),
         4 => Ok(AddAction::Replace),
         other => Err(OscError::UnsupportedAddAction(other)),
+    }
+}
+
+/// The numeric tags `sc_msg_iter::geti` recognizes for BufGenCmd and its arguments.
+fn b_gen_int(arg: &OscType) -> i32 {
+    match *arg {
+        OscType::Int(value) => value,
+        OscType::Float(value) => value as i32,
+        _ => 0,
     }
 }
 

@@ -766,6 +766,40 @@ impl Controller {
         })
     }
 
+    /// Copy live frames as scsynth's `/b_gen "copy"` does.
+    pub fn buffer_generate_copy(
+        &mut self,
+        dst: usize,
+        dst_start: i32,
+        src: usize,
+        src_start: i32,
+        count: i32,
+    ) -> Result<(), QueueFull> {
+        self.send(Command::GenerateBufferCopy {
+            dst,
+            dst_start,
+            src,
+            src_start,
+            count,
+        })
+    }
+
+    /// Apply a harmonic generator to the live buffer, after any earlier queued writes.
+    pub fn buffer_generate(
+        &mut self,
+        index: usize,
+        generator: plyphon_dsp::bgen::BufferGenerator,
+        flags: i32,
+        args: Box<[f32]>,
+    ) -> Result<(), QueueFull> {
+        self.send(Command::GenerateBuffer {
+            index,
+            generator,
+            flags,
+            args,
+        })
+    }
+
     /// Splice `src` into the live buffer at `index`, starting at flat (interleaved) index `dst_start`,
     /// leaving the buffer's dimensions unchanged (scsynth's `/b_read` into an already-allocated
     /// buffer). The buffer stays in place; `src` is copied in (clamped to both buffers) then trashed
