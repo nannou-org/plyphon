@@ -1,11 +1,10 @@
 //! Non-band-limited low-frequency oscillators - plyphon's ports of scsynth's `LFSaw`, `LFPulse`,
-//! `Impulse`, `LFTri`, `LFPar`, `LFCub`, `VarSaw` and `SyncSaw`.
+//! `Impulse`, `LFTri`, `LFPar`, `LFCub`, `VarSaw`, `SyncSaw` and `LFGauss` (LFUGens.cpp).
 //!
 //! These are control/LFO sources (and raw audio waves); for clean band-limited audio use [`Saw`] and
-//! [`Pulse`]. Frequency is read at control rate (one value per block), so frequency modulation is at
-//! block resolution. Each writes a full block; a `.kr` instance just publishes the first sample.
-//! `LFTri`/`LFPar`/`LFCub`/`VarSaw`/`SyncSaw` use scsynth's own phase accumulators (kept in `f64`)
-//! and per-cycle wrap points, seeding their initial phase in [`Unit::init`].
+//! [`Pulse`]. Each keeps its phase in `f64` and advances it by an `f32` increment (scsynth's
+//! `mFreqMul` is a `float`), runs the calc function its scsynth constructor selects from the input
+//! rates (an audio-rate frequency is read every sample), and constructs as that constructor does.
 //!
 //! [`Saw`]: crate::unit::Saw
 //! [`Pulse`]: crate::unit::Pulse
@@ -14,49 +13,61 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
+use crate::unit::{BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::math;
+use plyphon_dsp::rate::Rate;
 
 /// `LFSaw.ar/kr(freq, iphase)`: a non-band-limited sawtooth. The output *is* the phase, ramping
 /// through `[-1, 1)` from `iphase` (scsynth's convention: `iphase` 0 starts at 0, rises to 1, wraps
-/// to -1 - not a ramp starting at -1).
+/// to -1). `iphase` is not wrapped, so the first sample is `iphase` itself.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFSaw {
     phase: f64,
+    freq_mul: f32,
+    audio: u32,
 }
 
 impl LFSaw {
-    const FREQ: usize = 0;
     const IPHASE: usize = 1;
+
+    /// `LFSaw_next_a` when `audio`, else `LFSaw_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let mut phase = self.phase;
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            let z = phase as f32;
+            phase += inc as f64;
+            if audio {
+                if phase >= 1.0 {
+                    phase -= 2.0;
+                } else if phase <= -1.0 {
+                    phase += 2.0;
+                }
+            } else if inc >= 0.0 {
+                if phase >= 1.0 {
+                    phase -= 2.0;
+                }
+            } else if phase <= -1.0 {
+                phase += 2.0;
+            }
+            z
+        });
+        self.phase = phase;
+    }
 }
 
 impl Unit for LFSaw {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // `iphase` is in cycles over `[0, 2)` (sclang's convention); map into the `[-1, 1)` ramp.
-        let iphase = if ctx.ins.len() > Self::IPHASE {
-            ctx.ins.control(Self::IPHASE) as f64
-        } else {
-            0.0
-        };
-        self.phase = math::rem_euclid(iphase + 1.0, 2.0) - 1.0;
-        crate::unit::calc_and_restore(self, ctx)
+        self.freq_mul = (2.0 * ctx.own.sample_dur) as f32;
+        self.phase = read_input(&ctx.ins, Self::IPHASE, 0.0) as f64;
+        let seeded = *self;
+        self.next(ctx, false);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // scsynth's `mFreqMul`: 2 units of phase per cycle.
-        let inc = ctx.ins.control(Self::FREQ) as f64 * 2.0 * ctx.own.sample_dur;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            *o = phase as f32;
-            phase += inc;
-            if phase >= 1.0 {
-                phase -= 2.0;
-            } else if phase <= -1.0 {
-                phase += 2.0;
-            }
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -65,52 +76,67 @@ impl Unit for LFSaw {
 pub struct LFSawCtor;
 
 impl UnitDef for LFSawCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(LFSaw { phase: 0.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        Ok(unit_spec(LFSaw {
+            phase: 0.0,
+            freq_mul: 0.0,
+            audio: is_audio(ctx, 0),
+        }))
     }
 }
 
 /// `LFPulse.ar/kr(freq, iphase, width)`: a non-band-limited pulse, output 0 or 1 with duty `width`
-/// (default 0.5), starting `iphase` cycles into the waveform.
+/// (default 0.5), starting `iphase` cycles into the waveform. A new `width` takes effect at the
+/// next wrap, which outputs at least one sample of the opposite polarity.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFPulse {
     phase: f64,
+    freq_mul: f32,
+    duty: f32,
+    audio: u32,
+    _pad: u32,
 }
 
 impl LFPulse {
-    const FREQ: usize = 0;
     const IPHASE: usize = 1;
     const WIDTH: usize = 2;
+
+    /// `LFPulse_next_a` when `audio`, else `LFPulse_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let next_duty = read_input(&ctx.ins, Self::WIDTH, 0.5);
+        let (mut phase, mut duty) = (self.phase, self.duty);
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            let z = if phase >= 1.0 {
+                phase -= 1.0;
+                duty = next_duty;
+                if duty <= 0.5 { 1.0 } else { 0.0 }
+            } else if phase < duty as f64 {
+                1.0
+            } else {
+                0.0
+            };
+            phase += inc as f64;
+            z
+        });
+        self.phase = phase;
+        self.duty = duty;
+    }
 }
 
 impl Unit for LFPulse {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let iphase = if ctx.ins.len() > Self::IPHASE {
-            ctx.ins.control(Self::IPHASE) as f64
-        } else {
-            0.0
-        };
-        self.phase = math::rem_euclid(iphase, 1.0);
-        crate::unit::calc_and_restore(self, ctx)
+        self.freq_mul = ctx.own.sample_dur as f32;
+        self.phase = read_input(&ctx.ins, Self::IPHASE, 0.0) as f64;
+        self.duty = read_input(&ctx.ins, Self::WIDTH, 0.5);
+        let seeded = *self;
+        self.next(ctx, false);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let inc = ctx.ins.control(Self::FREQ) as f64 * ctx.own.sample_dur;
-        let width = if ctx.ins.len() > Self::WIDTH {
-            ctx.ins.control(Self::WIDTH)
-        } else {
-            0.5
-        } as f64;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            *o = if phase < width { 1.0 } else { 0.0 };
-            phase += inc;
-            if phase >= 1.0 {
-                phase -= 1.0;
-            }
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -119,52 +145,159 @@ impl Unit for LFPulse {
 pub struct LFPulseCtor;
 
 impl UnitDef for LFPulseCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(LFPulse { phase: 0.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        Ok(unit_spec(LFPulse {
+            phase: 0.0,
+            freq_mul: 0.0,
+            duty: 0.0,
+            audio: is_audio(ctx, 0),
+            _pad: 0,
+        }))
     }
 }
 
-/// `Impulse.ar/kr(freq, phase)`: a single-sample impulse of 1.0 at the start of each period, 0
-/// otherwise. `phase` is the starting phase in cycles: 0 (the default) fires immediately
-/// (scsynth special-cases it to 1), and e.g. 0.9 starts nine tenths through the cycle, firing
-/// after the remaining tenth.
+/// Calc-variant tags for [`Impulse`]: scsynth's `Impulse_next_{freq}{phase}`, chosen from the two
+/// input rates (`i` scalar, `k` control, `a` audio).
+mod impulse_calc {
+    pub const II: u32 = 0;
+    pub const IK: u32 = 1;
+    pub const KI: u32 = 2;
+    pub const KK: u32 = 3;
+    pub const AI: u32 = 4;
+    pub const AK: u32 = 5;
+    pub const AA: u32 = 6;
+}
+
+/// `Impulse.ar/kr(freq, phase)`: a single-sample impulse of 1.0 each time a wrapping phasor wraps.
+/// `phase` offsets the phasor in cycles: 0 (the default) fires on the first sample, 0.9 fires after
+/// the remaining tenth of a cycle, and a change of `phase` moves the phasor without firing.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Impulse {
     phase: f64,
+    phase_offset: f64,
+    phase_increment: f64,
+    freq_mul: f32,
+    calc: u32,
 }
 
 impl Impulse {
     const FREQ: usize = 0;
     const PHASE: usize = 1;
+
+    /// The calc function scsynth's `Impulse_Ctor` selects.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>) {
+        use impulse_calc::*;
+        let ins = ctx.ins;
+        let slope_factor = ctx.own.slope_factor;
+        let freq_mul = self.freq_mul;
+        let out = ctx.outs.audio(0);
+        let mut phase = self.phase;
+        let mut inc = self.phase_increment;
+        let mut off = self.phase_offset;
+        let mut off_slope = 0.0;
+        if matches!(self.calc, IK | KK | AK) {
+            off = ins.control(Self::PHASE) as f64;
+            off_slope = (off - self.phase_offset) * slope_factor;
+        }
+        let off_changed = off_slope != 0.0;
+        match self.calc {
+            II | IK => {
+                for o in out.iter_mut() {
+                    *o = test_wrap_phase(inc, &mut phase);
+                    if off_changed {
+                        phase += off_slope;
+                        test_wrap_phase(inc, &mut phase);
+                    }
+                    phase += inc;
+                }
+            }
+            KI | KK => {
+                let next_inc = (ins.control(Self::FREQ) * freq_mul) as f64;
+                let inc_slope = (next_inc - inc) * slope_factor;
+                for o in out.iter_mut() {
+                    *o = test_wrap_phase(inc, &mut phase);
+                    if off_changed {
+                        phase += off_slope;
+                        test_wrap_phase(inc, &mut phase);
+                    }
+                    inc += inc_slope;
+                    phase += inc;
+                }
+                inc = next_inc;
+            }
+            AA => {
+                let offs = ins.audio(Self::PHASE);
+                for ((o, &freq), &next_off) in out.iter_mut().zip(ins.audio(Self::FREQ)).zip(offs) {
+                    let z = test_wrap_phase(inc, &mut phase);
+                    phase += (next_off as f64 - off) as f32 as f64;
+                    test_wrap_phase(inc, &mut phase);
+                    inc = (freq * freq_mul) as f64;
+                    *o = z;
+                    phase += inc;
+                    off = next_off as f64;
+                }
+            }
+            _ => {
+                for (o, &freq) in out.iter_mut().zip(ins.audio(Self::FREQ)) {
+                    let z = test_wrap_phase(inc, &mut phase);
+                    if off_changed {
+                        phase += off_slope;
+                        test_wrap_phase(inc, &mut phase);
+                    }
+                    inc = (freq * freq_mul) as f64;
+                    *o = z;
+                    phase += inc;
+                }
+            }
+        }
+        self.phase = phase;
+        self.phase_increment = inc;
+        self.phase_offset = off;
+    }
+}
+
+/// scsynth's `Impulse_testWrapPhase`: wraps `phase` back into `[0, 1]` once it passes the end its
+/// increment heads for, returning 1 when it did.
+fn test_wrap_phase(prev_inc: f64, phase: &mut f64) -> f32 {
+    if prev_inc < 0.0 {
+        if *phase > 0.0 {
+            return 0.0;
+        }
+        *phase += 1.0;
+        if *phase <= 0.0 {
+            *phase -= math::ceil(*phase);
+        }
+    } else {
+        if *phase < 1.0 {
+            return 0.0;
+        }
+        *phase -= 1.0;
+        if *phase >= 1.0 {
+            *phase -= math::floor(*phase);
+        }
+    }
+    1.0
 }
 
 impl Unit for Impulse {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let iphase = if ctx.ins.len() > Self::PHASE {
-            ctx.ins.control(Self::PHASE) as f64
-        } else {
-            0.0
-        };
-        let p = math::rem_euclid(iphase, 1.0);
-        // Start at the cycle boundary when unphased, so the first sample is an impulse.
-        self.phase = if p == 0.0 { 1.0 } else { p };
-        crate::unit::calc_and_restore(self, ctx)
+        self.phase_offset = read_input(&ctx.ins, Self::PHASE, 0.0) as f64;
+        self.freq_mul = ctx.own.sample_dur as f32;
+        self.phase_increment = (ctx.ins.control(Self::FREQ) * self.freq_mul) as f64;
+        let mut phase = wrap(self.phase_offset, 0.0, 1.0);
+        if phase == 0.0 && self.phase_increment >= 0.0 {
+            phase = 1.0;
+        }
+        self.phase = phase;
+        let seeded = *self;
+        self.next(ctx);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let inc = ctx.ins.control(Self::FREQ) as f64 * ctx.own.sample_dur;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            if phase >= 1.0 {
-                phase -= 1.0;
-                *o = 1.0;
-            } else {
-                *o = 0.0;
-            }
-            phase += inc;
-        }
-        self.phase = phase;
+        self.next(ctx);
         DoneAction::Nothing
     }
 }
@@ -173,9 +306,25 @@ impl Unit for Impulse {
 pub struct ImpulseCtor;
 
 impl UnitDef for ImpulseCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        // `init` seeds the phase; start at the cycle boundary for the un-phased default.
-        Ok(unit_spec(Impulse { phase: 1.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        use impulse_calc::*;
+        let phase = ctx.input_rates.get(Impulse::PHASE).copied();
+        let calc = match (ctx.input_rates.first().copied(), phase) {
+            (Some(Rate::Audio), None | Some(Rate::Scalar)) => AI,
+            (Some(Rate::Audio), Some(Rate::Audio)) => AA,
+            (Some(Rate::Audio), _) => AK,
+            (Some(Rate::Control), None | Some(Rate::Scalar)) => KI,
+            (Some(Rate::Control), _) => KK,
+            (_, None | Some(Rate::Scalar)) => II,
+            _ => IK,
+        };
+        Ok(unit_spec(Impulse {
+            phase: 0.0,
+            phase_offset: 0.0,
+            phase_increment: 0.0,
+            freq_mul: 0.0,
+            calc,
+        }))
     }
 }
 
@@ -184,26 +333,38 @@ impl UnitDef for ImpulseCtor {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFTri {
     phase: f64,
+    freq_mul: f32,
+    audio: u32,
+}
+
+impl LFTri {
+    /// `LFTri_next_a` when `audio`, else `LFTri_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let mut phase = self.phase;
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            let z = (if phase > 1.0 { 2.0 - phase } else { phase }) as f32;
+            phase += inc as f64;
+            if phase >= 3.0 {
+                phase -= 4.0;
+            }
+            z
+        });
+        self.phase = phase;
+    }
 }
 
 impl Unit for LFTri {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.phase = math::rem_euclid(ctx.ins.control(1) as f64, 4.0);
-        crate::unit::calc_and_restore(self, ctx)
+        self.freq_mul = (4.0 * ctx.own.sample_dur) as f32;
+        self.phase = wrap(ctx.ins.control(1) as f64, 0.0, 4.0);
+        let seeded = *self;
+        self.next(ctx, false);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let freq = ctx.ins.control(0) as f64 * 4.0 * ctx.own.sample_dur;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            let z = if phase > 1.0 { 2.0 - phase } else { phase };
-            phase += freq;
-            if phase >= 3.0 {
-                phase -= 4.0;
-            }
-            *o = z as f32;
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -214,30 +375,45 @@ impl Unit for LFTri {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFPar {
     phase: f64,
+    freq_mul: f32,
+    audio: u32,
+}
+
+impl LFPar {
+    /// `LFPar_next_a` when `audio`, else `LFPar_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let mut phase = self.phase;
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            let y = if phase < 1.0 {
+                let z = phase as f32;
+                1.0 - z * z
+            } else if phase < 3.0 {
+                let z = (phase - 2.0) as f32;
+                z * z - 1.0
+            } else {
+                phase -= 4.0;
+                let z = phase as f32;
+                1.0 - z * z
+            };
+            phase += inc as f64;
+            y
+        });
+        self.phase = phase;
+    }
 }
 
 impl Unit for LFPar {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.freq_mul = (4.0 * ctx.own.sample_dur) as f32;
         self.phase = ctx.ins.control(1) as f64;
-        crate::unit::calc_and_restore(self, ctx)
+        let seeded = *self;
+        self.next(ctx, false);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let freq = ctx.ins.control(0) as f64 * 4.0 * ctx.own.sample_dur;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            if phase < 1.0 {
-                *o = (1.0 - phase * phase) as f32;
-            } else if phase < 3.0 {
-                let z = phase - 2.0;
-                *o = (z * z - 1.0) as f32;
-            } else {
-                phase -= 4.0;
-                *o = (1.0 - phase * phase) as f32;
-            }
-            phase += freq;
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -247,81 +423,103 @@ impl Unit for LFPar {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFCub {
     phase: f64,
+    freq_mul: f32,
+    audio: u32,
+}
+
+impl LFCub {
+    /// `LFCub_next_a` when `audio`, else `LFCub_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let mut phase = self.phase;
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            let z = if phase < 1.0 {
+                phase as f32
+            } else if phase < 2.0 {
+                (2.0 - phase) as f32
+            } else {
+                phase -= 2.0;
+                phase as f32
+            };
+            phase += inc as f64;
+            z * z * (6.0 - 4.0 * z) - 1.0
+        });
+        self.phase = phase;
+    }
 }
 
 impl Unit for LFCub {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.freq_mul = (2.0 * ctx.own.sample_dur) as f32;
         self.phase = ctx.ins.control(1) as f64 + 0.5;
-        crate::unit::calc_and_restore(self, ctx)
+        let seeded = *self;
+        self.next(ctx, false);
+        *self = seeded;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let freq = ctx.ins.control(0) as f64 * 2.0 * ctx.own.sample_dur;
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            let z = if phase < 1.0 {
-                phase
-            } else if phase < 2.0 {
-                2.0 - phase
-            } else {
-                phase -= 2.0;
-                phase
-            };
-            *o = (z * z * (6.0 - 4.0 * z) - 1.0) as f32;
-            phase += freq;
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
 
 /// `VarSaw.ar/kr(freq, iphase, width)`: a variable-duty triangle/saw - `width` (0..1) moves the peak,
-/// morphing from a rising ramp through a triangle to a falling ramp.
+/// morphing from a rising ramp through a triangle to a falling ramp. A new `width` takes effect at
+/// the next wrap.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct VarSaw {
     phase: f64,
+    freq_mul: f32,
     duty: f32,
-    invduty: f32,
-    inv1duty: f32,
+    inv_duty: f32,
+    inv1_duty: f32,
+    audio: u32,
     _pad: u32,
 }
 
 impl VarSaw {
+    /// Sets `duty` and the two slopes derived from it.
     fn set_duty(&mut self, duty: f32) {
-        self.duty = duty.clamp(0.001, 0.999);
-        self.invduty = 2.0 / self.duty;
-        self.inv1duty = 2.0 / (1.0 - self.duty);
+        self.duty = clip(duty, 0.001, 0.999);
+        self.inv_duty = 2.0 / self.duty;
+        self.inv1_duty = 2.0 / (1.0 - self.duty);
+    }
+
+    /// `VarSaw_next_a` when `audio`, else `VarSaw_next_k`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let next_duty = ctx.ins.control(2);
+        let mut unit = *self;
+        each_inc(ctx, audio, self.freq_mul, |inc| {
+            if unit.phase >= 1.0 {
+                unit.phase -= 1.0;
+                unit.set_duty(next_duty);
+            }
+            let z = (if unit.phase < unit.duty as f64 {
+                unit.phase * unit.inv_duty as f64
+            } else {
+                (1.0 - unit.phase) * unit.inv1_duty as f64
+            }) as f32;
+            unit.phase += inc as f64;
+            z - 1.0
+        });
+        *self = unit;
     }
 }
 
 impl Unit for VarSaw {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.phase = math::rem_euclid(ctx.ins.control(1) as f64, 1.0);
+        self.freq_mul = ctx.own.sample_dur as f32;
+        self.phase = wrap(ctx.ins.control(1) as f64, 0.0, 1.0);
         self.set_duty(ctx.ins.control(2));
-        crate::unit::calc_and_restore(self, ctx)
+        let phase = self.phase;
+        self.next(ctx, false);
+        self.phase = phase;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let freq = ctx.ins.control(0) as f64 * ctx.own.sample_dur;
-        let next_duty = ctx.ins.control(2);
-        let mut phase = self.phase;
-        for o in ctx.outs.audio(0).iter_mut() {
-            if phase >= 1.0 {
-                phase -= 1.0;
-                self.set_duty(next_duty);
-            }
-            let (duty, invduty, inv1duty) =
-                (self.duty as f64, self.invduty as f64, self.inv1duty as f64);
-            let z = if phase < duty {
-                phase * invduty
-            } else {
-                (1.0 - phase) * inv1duty
-            };
-            phase += freq;
-            *o = (z - 1.0) as f32;
-        }
-        self.phase = phase;
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -333,29 +531,56 @@ impl Unit for VarSaw {
 pub struct SyncSaw {
     phase1: f64,
     phase2: f64,
+    freq_mul: f32,
+    /// Bit 0: `syncFreq` is audio-rate; bit 1: `sawFreq` is.
+    audio: u32,
 }
 
-impl Unit for SyncSaw {
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let fmul = 2.0 * ctx.own.sample_dur;
-        let freq1x = ctx.ins.control(0) as f64 * fmul;
-        let freq2x = ctx.ins.control(1) as f64 * fmul;
+impl SyncSaw {
+    /// `SyncSaw_next_{kk,ak,ka,aa}` as `audio` selects.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: u32) {
+        let freq_mul = self.freq_mul;
+        let (freq1, freq2) = (ctx.ins.audio(0), ctx.ins.audio(1));
+        let freq1_k = ctx.ins.control(0) * freq_mul;
+        let freq2_k = ctx.ins.control(1) * freq_mul;
         let (mut phase1, mut phase2) = (self.phase1, self.phase2);
-        for o in ctx.outs.audio(0).iter_mut() {
-            let z = phase2;
-            phase2 += freq2x;
+        for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
+            let freq1x = if audio & 1 != 0 {
+                freq1[i] * freq_mul
+            } else {
+                freq1_k
+            };
+            let freq2x = if audio & 2 != 0 {
+                freq2[i] * freq_mul
+            } else {
+                freq2_k
+            };
+            let z = phase2 as f32;
+            phase2 += freq2x as f64;
             if phase2 >= 1.0 {
                 phase2 -= 2.0;
             }
-            phase1 += freq1x;
+            phase1 += freq1x as f64;
             if phase1 >= 1.0 {
                 phase1 -= 2.0;
-                phase2 = (phase1 + 1.0) * freq2x / freq1x - 1.0;
+                phase2 = (phase1 + 1.0) * freq2x as f64 / freq1x as f64 - 1.0;
             }
-            *o = z as f32;
+            *o = z;
         }
         self.phase1 = phase1;
         self.phase2 = phase2;
+    }
+}
+
+impl Unit for SyncSaw {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.freq_mul = (2.0 * ctx.own.sample_dur) as f32;
+        self.next(ctx, 0);
+        DoneAction::Nothing
+    }
+
+    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.next(ctx, self.audio);
         DoneAction::Nothing
     }
 }
@@ -364,8 +589,12 @@ impl Unit for SyncSaw {
 pub struct LFTriCtor;
 
 impl UnitDef for LFTriCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(LFTri { phase: 0.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        Ok(unit_spec(LFTri {
+            phase: 0.0,
+            freq_mul: 0.0,
+            audio: is_audio(ctx, 0),
+        }))
     }
 }
 
@@ -373,8 +602,12 @@ impl UnitDef for LFTriCtor {
 pub struct LFParCtor;
 
 impl UnitDef for LFParCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(LFPar { phase: 0.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        Ok(unit_spec(LFPar {
+            phase: 0.0,
+            freq_mul: 0.0,
+            audio: is_audio(ctx, 0),
+        }))
     }
 }
 
@@ -382,8 +615,12 @@ impl UnitDef for LFParCtor {
 pub struct LFCubCtor;
 
 impl UnitDef for LFCubCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(LFCub { phase: 0.0 }))
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        Ok(unit_spec(LFCub {
+            phase: 0.0,
+            freq_mul: 0.0,
+            audio: is_audio(ctx, 0),
+        }))
     }
 }
 
@@ -391,12 +628,14 @@ impl UnitDef for LFCubCtor {
 pub struct VarSawCtor;
 
 impl UnitDef for VarSawCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
         Ok(unit_spec(VarSaw {
             phase: 0.0,
-            duty: 0.5,
-            invduty: 4.0,
-            inv1duty: 4.0,
+            freq_mul: 0.0,
+            duty: 0.0,
+            inv_duty: 0.0,
+            inv1_duty: 0.0,
+            audio: is_audio(ctx, 0),
             _pad: 0,
         }))
     }
@@ -413,20 +652,31 @@ impl UnitDef for SyncSawCtor {
         Ok(unit_spec(SyncSaw {
             phase1: 0.0,
             phase2: 0.0,
+            freq_mul: 0.0,
+            audio: is_audio(ctx, 0) | is_audio(ctx, 1) << 1,
         }))
     }
+}
+
+/// Calc-variant tags for [`LFGauss`]: scsynth's `LFGauss_next_{k,a,aa}`.
+mod gauss_calc {
+    pub const K: u32 = 0;
+    pub const A: u32 = 1;
+    pub const AA: u32 = 2;
 }
 
 /// `LFGauss.ar/kr(duration, width, iphase, loop, doneAction)`: a Gaussian-shaped grain/LFO. Over
 /// `duration` seconds an internal ramp sweeps `[-1, 1]`; the output is the Gaussian bump `exp(-0.5 *
 /// ((phase - iphase) / width)^2)`. When the ramp completes it either loops (`loop != 0`, the default)
-/// or marks itself done and fires `doneAction` (so a grain can free its own synth). All inputs are read
-/// at control rate.
+/// or requests `doneAction` on each sample past the end (so a grain can free its own synth), without
+/// marking the unit done.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LFGauss {
-    /// The ramp position, in `[-1, 1]`, advanced by `2 / (duration * sampleRate)` per sample.
+    /// The ramp position, in `[-1, 1]`.
     phase: f64,
+    calc: u32,
+    _pad: u32,
 }
 
 impl LFGauss {
@@ -435,51 +685,55 @@ impl LFGauss {
     const IPHASE: usize = 2;
     const LOOP: usize = 3;
     const DONE: usize = 4;
+
+    /// The calc function `calc` names.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, calc: u32) {
+        let ins = ctx.ins;
+        let done = DoneAction::from_code(read_input(&ins, Self::DONE, 0.0));
+        let b = read_input(&ins, Self::IPHASE, 0.0);
+        let looping = read_input(&ins, Self::LOOP, 1.0) != 0.0;
+        let k_step = (2.0 / (ins.control(Self::DURATION) as f64 * ctx.own.sample_rate)) as f32;
+        let sr = ctx.own.sample_rate as f32;
+        let factor = |c: f32| -1.0 / (2.0 * c * c);
+        let k_factor = factor(ins.control(Self::WIDTH));
+        let (durs, widths) = (ins.audio(Self::DURATION), ins.audio(Self::WIDTH));
+        let mut x = self.phase - b as f64;
+        for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
+            if x > 1.0 {
+                if looping {
+                    x -= 2.0;
+                } else {
+                    ctx.node_ops.done(ctx.node_id, done);
+                }
+            }
+            let step = if calc == gauss_calc::K {
+                k_step
+            } else {
+                2.0 / (durs[i] * sr)
+            };
+            let factor = if calc == gauss_calc::AA {
+                factor(widths[i])
+            } else {
+                k_factor
+            };
+            *o = math::exp(x * x * factor as f64) as f32;
+            x += step as f64;
+        }
+        self.phase = x + b as f64;
+    }
 }
 
 impl Unit for LFGauss {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        crate::unit::calc_and_restore(self, ctx)
+        self.phase = -1.0;
+        self.next(ctx, gauss_calc::K);
+        self.phase = -1.0;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let dur = ctx.ins.control(Self::DURATION) as f64;
-        // A zero/negative width or duration would poison the block with NaN/inf; floor them.
-        let width = (ctx.ins.control(Self::WIDTH) as f64).abs().max(1e-6);
-        let iphase = read_input(&ctx.ins, Self::IPHASE, 0.0) as f64;
-        let loop_on = read_input(&ctx.ins, Self::LOOP, 1.0) != 0.0;
-        let done_action = if ctx.ins.len() > Self::DONE {
-            DoneAction::from_code(ctx.ins.control(Self::DONE))
-        } else {
-            DoneAction::Nothing
-        };
-
-        let step = 2.0 * ctx.own.sample_dur / dur.abs().max(1e-9);
-        let factor = -1.0 / (2.0 * width * width);
-        let mut x = self.phase - iphase;
-        let mut completed = false;
-        for o in ctx.outs.audio(0).iter_mut() {
-            if x > 1.0 {
-                if loop_on {
-                    x -= 2.0;
-                } else {
-                    completed = true;
-                }
-            }
-            *o = math::exp(x * x * factor) as f32;
-            x += step;
-        }
-        self.phase = x + iphase;
-        if completed {
-            // Reaching the end marks the unit done (scsynth's `mDone`), so a watcher sees it even when
-            // `doneAction` is 0.
-            ctx.done.mark_done();
-        }
-        if completed {
-            done_action
-        } else {
-            DoneAction::Nothing
-        }
+        self.next(ctx, self.calc);
+        DoneAction::Nothing
     }
 }
 
@@ -491,13 +745,76 @@ impl UnitDef for LFGaussCtor {
         if ctx.input_rates.len() < 2 {
             return Err(BuildError::WrongInputCount);
         }
-        // Start the ramp at the beginning of the sweep (scsynth's `mPhase = -1`).
-        Ok(unit_spec(LFGauss { phase: -1.0 }))
+        let calc = match (is_audio(ctx, 0), is_audio(ctx, 1)) {
+            (0, _) => gauss_calc::K,
+            (_, 0) => gauss_calc::A,
+            _ => gauss_calc::AA,
+        };
+        Ok(unit_spec(LFGauss {
+            phase: -1.0,
+            calc,
+            _pad: 0,
+        })
+        .with_node_ops(1))
     }
 }
 
+/// Writes `step(inc)` to each output sample, `inc` being that sample's `f32` phase increment:
+/// `ZXP(freq) * freqmul` for an audio-rate frequency (input 0), else `ZIN0(0) * mFreqMul`.
+fn each_inc(
+    ctx: &mut ProcessCtx<'_>,
+    audio: bool,
+    freq_mul: f32,
+    mut step: impl FnMut(f32) -> f32,
+) {
+    let out = ctx.outs.audio(0);
+    if audio {
+        for (o, &freq) in out.iter_mut().zip(ctx.ins.audio(0)) {
+            *o = step(freq * freq_mul);
+        }
+    } else {
+        let inc = ctx.ins.control(0) * freq_mul;
+        for o in out.iter_mut() {
+            *o = step(inc);
+        }
+    }
+}
+
+/// Whether input `i` is audio-rate (scsynth's `INRATE(i) == calc_FullRate`), as a `Pod` flag.
+fn is_audio(ctx: &BuildContext<'_>, i: usize) -> u32 {
+    (ctx.input_rates.get(i) == Some(&Rate::Audio)) as u32
+}
+
+/// scsynth's `sc_wrap(double in, double lo, double hi)`.
+fn wrap(mut x: f64, lo: f64, hi: f64) -> f64 {
+    let range = hi - lo;
+    if x >= hi {
+        x -= range;
+        if x < hi {
+            return x;
+        }
+    } else if x < lo {
+        x += range;
+        if x >= lo {
+            return x;
+        }
+    } else {
+        return x;
+    }
+    if hi == lo {
+        return lo;
+    }
+    x - range * math::floor((x - lo) / range)
+}
+
+/// scsynth's `sc_clip`: `std::max(std::min(x, hi), lo)`.
+fn clip(x: f32, lo: f32, hi: f32) -> f32 {
+    let x = if hi < x { hi } else { x };
+    if x < lo { lo } else { x }
+}
+
 /// Read input `i` as a single value, or `default` if the unit was built with fewer inputs.
-fn read_input(ins: &crate::unit::Inputs<'_>, i: usize, default: f32) -> f32 {
+fn read_input(ins: &Inputs<'_>, i: usize, default: f32) -> f32 {
     if ins.len() > i {
         ins.control(i)
     } else {
