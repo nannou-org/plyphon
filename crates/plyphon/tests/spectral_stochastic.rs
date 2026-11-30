@@ -395,9 +395,9 @@ fn gendy1_sizes_its_breakpoints_from_a_wired_init_cps() {
 }
 
 #[test]
-fn ienvgen_clamps_an_oversized_stage_count_to_its_inputs() {
-    // A def declaring a huge numSegments with only one actual segment must clamp the walk to the
-    // inputs it carries (the pre-clamp code spun the search a billion iterations per sample).
+fn ienvgen_with_an_oversized_stage_count_is_silenced() {
+    // scsynth's `IEnvGen_Ctor` allocates `numSegments * 4 + 1` floats; a billion segments overflows
+    // the size, the allocation fails, and `ClearUnitIfMemFailed` silences the unit.
     let units = vec![
         UnitSpec::new(
             "IEnvGen",
@@ -417,9 +417,5 @@ fn ienvgen_clamps_an_oversized_stage_count_to_its_inputs() {
         ),
         out(0),
     ];
-    let got = render(units, 1)[0];
-    assert!(
-        (got - 0.5).abs() < 1e-4,
-        "clamped walk should still read the real segment, got {got}"
-    );
+    assert_eq!(render(units, 1)[0], 0.0);
 }

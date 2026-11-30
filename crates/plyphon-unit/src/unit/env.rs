@@ -13,7 +13,8 @@
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{
-    BuiltUnit, DoneAction, DoneState, Inputs, NodeOpSink, ProcessCtx, Unit, unit_spec,
+    Aux, BuiltUnit, DoneAction, DoneState, InitCtx, Inputs, NodeOpSink, ProcessCtx, Unit,
+    unit_spec, unit_spec_pool,
 };
 use bytemuck::{Pod, Zeroable};
 use core::f64::consts::PI;
@@ -588,24 +589,19 @@ fn get(ins: &Inputs<'_>, i: usize) -> f32 {
 /// segment (`duration, shapeCode, curveValue, endLevel`). The output is the envelope's value at
 /// `index - offset`, held below `0` and above the total duration - scsynth's `IEnvGen`.
 ///
-/// The segment values are read live from the inputs (they are constants in a baked def), so no
-/// per-unit envelope copy is kept; the last computed level is cached and reused while the index is
-/// unchanged, as scsynth does. Two deliberate divergences from scsynth: there the envelope is
-/// copied once at ctor and never re-read, so wiring a *changing* signal into an envelope slot
-/// diverges (constant-baked defs agree), and scsynth's Hold shape (8) outputs a stale cached
-/// level and then stores the segment's end level - stateful in scan order - where plyphon
-/// outputs the segment's start level throughout, the shape's evident intent.
+/// The constructor copies `offset`, the start level and the segments once, so later changes to
+/// those inputs are ignored; `numSegments` and `totalDuration` are read every block.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct IEnvGen {
-    /// The most recently computed output level.
+    /// The last computed level (scsynth's `m_level`).
     level: f32,
-    /// The previous index value; a matching index reuses `level`. Starts `NaN` so the first sample
-    /// always computes.
-    prev_point: f32,
-    /// `0`/`1`: control-rate output (one value) vs audio-rate (a full block from a per-sample index).
+    /// `offset`, read by the constructor.
+    offset: f32,
+    /// The last point computed (scsynth's `m_pointin`), which each raw index is compared with.
+    point_in: f32,
+    /// `0`/`1`: the index is audio-rate (`IEnvGen_next_a`), else `IEnvGen_next_k`.
     audio: u32,
-    _pad: u32,
 }
 
 impl IEnvGen {
@@ -615,34 +611,46 @@ impl IEnvGen {
     const NUM_SEGMENTS: usize = 3;
     const TOTAL_DUR: usize = 4;
 
-    /// Map an index into scsynth's `m_envvals` array to the corresponding unit input: entry `0` is
-    /// the start level (input 2), and every later entry `m` is input `4 + m` (the per-segment
-    /// `duration, shapeCode, curveValue, endLevel` run, starting at input 5).
-    fn envval(ins: &Inputs<'_>, m: usize) -> f32 {
-        if m == 0 {
-            get(ins, Self::START_LEVEL)
-        } else {
-            get(ins, 4 + m)
+    /// `IEnvGen_next_a` when `audio`, else `IEnvGen_next_k`, over the envelope copied into `aux`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
+        let ins = ctx.ins;
+        let (index, index_k) = (ins.audio(Self::INDEX), ins.control(Self::INDEX));
+        let num_stages = get(&ins, Self::NUM_SEGMENTS) as i32;
+        let total_dur = get(&ins, Self::TOTAL_DUR);
+        let envvals = ctx.aux.f32_mut();
+        let mut level = self.level;
+        for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
+            let point_in = if audio { index[i] } else { index_k };
+            if point_in != self.point_in {
+                let diff = point_in - self.offset;
+                let point = if diff > 0.0 { diff } else { 0.0 };
+                self.point_in = point;
+                level = if point >= total_dur {
+                    self.level = envval(envvals, num_stages.wrapping_mul(4) as usize);
+                    self.level
+                } else if point <= 0.0 {
+                    self.level = envval(envvals, 0);
+                    self.level
+                } else {
+                    self.segment_level(envvals, point)
+                };
+            }
+            *o = level;
         }
     }
 
-    /// The envelope's value at `point` seconds, by the same segment search and per-segment shaping
-    /// scsynth's `IEnvGen` uses.
-    fn level_at(ins: &Inputs<'_>, num_segments: usize, total_dur: f32, point: f32) -> f32 {
-        if point >= total_dur {
-            return Self::envval(ins, num_segments * 4);
-        }
-        if point <= 0.0 {
-            return Self::envval(ins, 0);
-        }
-        // Walk the segments, subtracting each duration, until `point` falls inside one.
+    /// The level at `point` inside the envelope: the segment search and `GET_ENV_VAL` of
+    /// `IEnvGen_next_k`.
+    fn segment_level(&mut self, envvals: &[f32], point: f32) -> f32 {
+        use core::f64::consts::{FRAC_PI_2, PI};
         let mut newtime = 0.0f32;
-        let mut segpos = point;
+        let mut stage = 0;
         let mut seglen = 0.0f32;
-        let mut stage = 0usize;
-        let mut j = 0usize;
-        while j < num_segments && point >= newtime {
-            seglen = Self::envval(ins, j * 4 + 1);
+        let mut segpos = point;
+        let mut j = 0;
+        // scsynth's search is unbounded; this one stops at the end of the copied envelope.
+        while point >= newtime && j * 4 + 1 < envvals.len() {
+            seglen = envvals[j * 4 + 1];
             newtime += seglen;
             segpos -= seglen;
             stage = j;
@@ -650,66 +658,72 @@ impl IEnvGen {
         }
         let stagemul = stage * 4;
         segpos += seglen;
-        let beg_level = Self::envval(ins, stagemul) as f64;
-        let shape_code = Self::envval(ins, stagemul + 2) as i32;
-        // scsynth reads the curve value as an `int`, so a fractional curve is truncated.
-        let curve_value = (Self::envval(ins, stagemul + 3) as i32) as f64;
-        let end_level = Self::envval(ins, stagemul + 4) as f64;
-        let pos = if seglen != 0.0 {
-            (segpos / seglen) as f64
-        } else {
-            1.0
+        let beg = envval(envvals, stagemul);
+        let shape = envval(envvals, stagemul + 2) as i32;
+        let curve = envval(envvals, stagemul + 3) as i32;
+        let end = envval(envvals, stagemul + 4);
+        let pos = segpos / seglen;
+        let (beg64, end64, pos64) = (beg as f64, end as f64, pos as f64);
+        let level = match shape {
+            0 => end,
+            8 => return core::mem::replace(&mut self.level, end),
+            2 => (beg64 * math::powf((end / beg) as f64, pos64)) as f32,
+            3 => (beg64 + (end - beg) as f64 * (-math::cos(PI * pos64) * 0.5 + 0.5)) as f32,
+            4 if beg < end => (beg64 + (end - beg) as f64 * math::sin(FRAC_PI_2 * pos64)) as f32,
+            4 => (end64 - (end - beg) as f64 * math::sin(FRAC_PI_2 - FRAC_PI_2 * pos64)) as f32,
+            5 if (curve as f32).abs() < 0.0001 => pos * (end - beg) + beg,
+            5 => {
+                let denom = 1.0 - math::exp(curve as f32 as f64);
+                let numer = 1.0 - math::exp((pos * curve as f32) as f64);
+                (beg64 + (end - beg) as f64 * (numer / denom)) as f32
+            }
+            6 => {
+                let (sqrt_beg, sqrt_end) = (math::sqrt(beg64), math::sqrt(end64));
+                let sqrt_level = pos64 * (sqrt_end - sqrt_beg) + sqrt_beg;
+                (sqrt_level * sqrt_level) as f32
+            }
+            7 => {
+                let third = 0.333_333_3_f32 as f64;
+                let (cbrt_beg, cbrt_end) = (math::powf(beg64, third), math::powf(end64, third));
+                let cbrt_level = pos64 * (cbrt_end - cbrt_beg) + cbrt_beg;
+                (cbrt_level * cbrt_level * cbrt_level) as f32
+            }
+            _ => pos * (end - beg) + beg,
         };
-        shape(shape_code, curve_value, beg_level, end_level, pos) as f32
+        self.level = level;
+        level
     }
 }
 
-impl IEnvGen {
-    /// Compute (and cache) the level for one raw index sample.
-    fn eval(
-        &mut self,
-        ins: &Inputs<'_>,
-        offset: f32,
-        num_segments: usize,
-        total_dur: f32,
-        raw: f32,
-    ) -> f32 {
-        let point = (raw - offset).max(0.0);
-        if point == self.prev_point {
-            return self.level;
-        }
-        self.prev_point = point;
-        self.level = Self::level_at(ins, num_segments, total_dur, point);
-        self.level
-    }
+/// `m_envvals[i]`, or 0 past the copied envelope (where scsynth reads past its allocation).
+fn envval(envvals: &[f32], i: usize) -> f32 {
+    envvals.get(i).copied().unwrap_or(0.0)
 }
 
 impl Unit for IEnvGen {
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let offset = get(&ins, Self::OFFSET);
-        // Clamp the declared stage count to the segments the inputs actually carry (four inputs
-        // per segment after the header), so a malformed def cannot spin the segment walk beyond
-        // the input list on the audio thread. scsynth walks its ctor-copied array unchecked.
-        let num_segments =
-            (get(&ins, Self::NUM_SEGMENTS) as usize).min(ins.len().saturating_sub(5) / 4);
-        let total_dur = get(&ins, Self::TOTAL_DUR);
+    fn alloc(&mut self, ctx: &InitCtx<'_>, aux: &mut Aux<'_>) {
+        let num_vals = (get(&ctx.ins, Self::NUM_SEGMENTS) as i32).wrapping_mul(4);
+        let len = num_vals.wrapping_add(1) as usize;
+        aux.alloc(len.wrapping_mul(core::mem::size_of::<f32>()));
+    }
 
-        if self.audio != 0 {
-            let index = if ins.rate(Self::INDEX) == Rate::Audio {
-                Some(ins.audio(Self::INDEX))
-            } else {
-                None
-            };
-            let broadcast = ins.control(Self::INDEX);
-            for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
-                let raw = index.map_or(broadcast, |s| s[i]);
-                *o = self.eval(&ins, offset, num_segments, total_dur, raw);
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        let ins = ctx.ins;
+        if let Some((start, segments)) = ctx.aux.f32_mut().split_first_mut() {
+            *start = get(&ins, Self::START_LEVEL);
+            for (i, v) in segments.iter_mut().enumerate() {
+                *v = get(&ins, 5 + i);
             }
-        } else {
-            let raw = ins.control(Self::INDEX);
-            *ctx.outs.control(0) = self.eval(&ins, offset, num_segments, total_dur, raw);
         }
+        self.offset = get(&ins, Self::OFFSET);
+        self.point_in = f32::NAN;
+        self.level = f32::NAN;
+        self.next(ctx, false);
+        DoneAction::Nothing
+    }
+
+    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.next(ctx, self.audio != 0);
         DoneAction::Nothing
     }
 }
@@ -722,81 +736,11 @@ impl UnitDef for IEnvGenCtor {
         if ctx.input_rates.len() <= IEnvGen::TOTAL_DUR {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(IEnvGen {
+        Ok(unit_spec_pool(IEnvGen {
             level: 0.0,
-            prev_point: f32::NAN,
-            audio: (ctx.rate == Rate::Audio) as u32,
-            _pad: 0,
+            offset: 0.0,
+            point_in: 0.0,
+            audio: (ctx.input_rates[IEnvGen::INDEX] == Rate::Audio) as u32,
         }))
-    }
-}
-
-/// Interpolate `start`..`end` at fraction `t` per a scsynth envelope curve type.
-fn shape(curve: i32, curve_value: f64, start: f64, end: f64, t: f64) -> f64 {
-    use core::f64::consts::{FRAC_PI_2, PI};
-    match curve {
-        0 => {
-            // Step: the whole segment sits at the target (the jump happens at segment start) -
-            // scsynth's `shape_Step`.
-            end
-        }
-        2 => {
-            // Exponential: a ratio sweep, with a small floor so a 0 endpoint stays finite.
-            let s = if start.abs() < 1e-5 {
-                1e-5_f64.copysign(if end == 0.0 { 1.0 } else { end })
-            } else {
-                start
-            };
-            let e = if end.abs() < 1e-5 {
-                1e-5_f64.copysign(s)
-            } else {
-                end
-            };
-            s * math::powf(e / s, t)
-        }
-        3 => {
-            // Sine: an ease-in-out S-curve.
-            start + (end - start) * (0.5 - 0.5 * math::cos(PI * t))
-        }
-        4 => {
-            // Welch: a quarter sine - convex rising, concave falling (scsynth's `shape_Welch`).
-            if start <= end {
-                start + (end - start) * math::sin(FRAC_PI_2 * t)
-            } else {
-                end - (end - start) * math::sin(FRAC_PI_2 - FRAC_PI_2 * t)
-            }
-        }
-        5 => {
-            // Custom curvature: `curve_value` 0 is linear, >0 eases out, <0 eases in.
-            if curve_value.abs() < 0.001 {
-                start + (end - start) * t
-            } else {
-                start
-                    + (end - start) * (1.0 - math::exp(t * curve_value))
-                        / (1.0 - math::exp(curve_value))
-            }
-        }
-        6 => {
-            // Squared: linear in sqrt space (scsynth's `shape_Squared`).
-            let y1 = math::sqrt(start);
-            let y2 = math::sqrt(end);
-            let y = y1 + (y2 - y1) * t;
-            y * y
-        }
-        7 => {
-            // Cubed: linear in cube-root space (scsynth's `shape_Cubed`, which likewise takes
-            // `pow(level, 1/3)` - NaN for a negative level, as in scsynth).
-            let y1 = math::powf(start, 1.0 / 3.0);
-            let y2 = math::powf(end, 1.0 / 3.0);
-            let y = y1 + (y2 - y1) * t;
-            y * y * y
-        }
-        8 => {
-            // Hold: keep the start for the whole segment, jumping to the target at the end
-            // (scsynth's `shape_Hold`).
-            if t >= 1.0 { end } else { start }
-        }
-        // Linear (1) and anything unsupported.
-        _ => start + (end - start) * t,
     }
 }
