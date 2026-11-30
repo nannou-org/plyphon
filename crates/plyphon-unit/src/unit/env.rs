@@ -3,58 +3,119 @@
 //! The envelope is passed as a flat array of inputs, exactly as SuperCollider encodes an `Env`:
 //! after the five control inputs (`gate`, `levelScale`, `levelBias`, `timeScale`, `doneAction`) come
 //! `initialLevel`, `numSegments`, `releaseNode`, `loopNode`, then four inputs per segment
-//! (`targetLevel`, `time`, `curveType`, `curveValue`). The generator walks the segments, shaping each
-//! by its curve; with a release node it sustains there until `gate` falls, then plays the remaining
-//! segments and fires its `doneAction`. The gate follows scsynth's `check_gate`: rising retriggers
-//! from the current level, `<= 0` releases, `<= -1` force-releases over `|gate| - 1` seconds. The
-//! gate is read once per block (audio-rate gates are block-quantised); looping (`loopNode`) is not
-//! yet handled.
-
-use bytemuck::{Pod, Zeroable};
+//! (`targetLevel`, `time`, `curveType`, `curveValue`). The unit is a line-by-line port of scsynth's
+//! `EnvGen` (LFUGens.cpp): the constructor picks `EnvGen_next_k` at control rate, `EnvGen_next_aa`
+//! at audio rate with an audio-rate gate (checked every sample), and otherwise `EnvGen_next_ak`, or
+//! its nova-simd variant at a block size that is a multiple of 16. Each segment is shaped
+//! incrementally in `f64`, the gate follows `check_gate`, and a gated envelope reaching its
+//! `releaseNode` loops back to its `loopNode` when it has one.
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec};
+use crate::unit::{
+    BuiltUnit, DoneAction, DoneState, Inputs, NodeOpSink, ProcessCtx, Unit, unit_spec,
+};
+use bytemuck::{Pod, Zeroable};
+use core::f64::consts::PI;
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
 
-/// Where the generator is in the envelope, stored as a `u32` so the state is [`Pod`].
-mod phase {
-    /// Playing the pre-release segments.
-    pub const ATTACK: u32 = 0;
-    /// Holding at the release node until the gate falls.
-    pub const SUSTAIN: u32 = 1;
-    /// Playing the post-release segments.
-    pub const RELEASE: u32 = 2;
-    /// Finished (holding the final level).
-    pub const DONE: u32 = 3;
+/// scsynth's `ENVGEN_NOT_STARTED` stage.
+const NOT_STARTED: i32 = 1_000_000_000;
+
+/// scsynth's envelope segment shapes (`shape_Step` ...).
+mod env_shape {
+    pub const STEP: i32 = 0;
+    pub const LINEAR: i32 = 1;
+    pub const EXPONENTIAL: i32 = 2;
+    pub const SINE: i32 = 3;
+    pub const WELCH: i32 = 4;
+    pub const CURVE: i32 = 5;
+    pub const SQUARED: i32 = 6;
+    pub const CUBED: i32 = 7;
+    pub const HOLD: i32 = 8;
+    pub const SUSTAIN: i32 = 9999;
+}
+
+/// The calc function `EnvGen_Ctor` selects, stored as a `u32` so the state is [`Pod`].
+mod calc {
+    /// `EnvGen_next_k`.
+    pub const K: u32 = 0;
+    /// `EnvGen_next_ak`.
+    pub const AK: u32 = 1;
+    /// `EnvGen_next_ak_nova`.
+    pub const AK_NOVA: u32 = 2;
+    /// `EnvGen_next_aa`.
+    pub const AA: u32 = 3;
 }
 
 /// `EnvGen.ar/kr(env, gate, levelScale, levelBias, timeScale, doneAction)`.
 ///
-/// `Pod` state for the rt-pool: `f64`s first, then the 4-byte fields (`prev_gate`, `seg_curve`, the
-/// segment index, the `phase` tag, and two `0`/`1` flags) - six 4-byte fields after six `f64`s, so
-/// `repr(C)` packs it with no implicit padding (72 bytes).
+/// The fields are scsynth's `EnvGen` members, the `f64`s first so `repr(C)` packs the `Pod` state
+/// with no implicit padding.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct EnvGen {
-    /// Current envelope level, before `levelScale`/`levelBias`.
+    a2: f64,
+    b1: f64,
+    y1: f64,
+    y2: f64,
+    grow: f64,
     level: f64,
-    pos: f64,
-    seg_dur: f64,
-    seg_start: f64,
-    seg_end: f64,
-    seg_curve_value: f64,
+    end_level: f64,
+    stage_residual: f64,
+    counter: i32,
+    stage: i32,
+    shape: i32,
+    release_node: i32,
     prev_gate: f32,
-    seg_curve: i32,
-    /// Current segment index.
-    seg: u32,
-    /// Envelope position tag (see [`phase`]).
-    phase: u32,
-    /// `0`/`1`: whether the first-block setup has run.
-    started: u32,
-    /// `0`/`1`: whether the done action has already fired.
-    fired: u32,
+    /// `0`/`1`: scsynth's `m_released`.
+    released: u32,
+    /// The calc function (see [`calc`]).
+    calc: u32,
+    _pad: u32,
+}
+
+/// What one calc call works on: the inputs, the output and how much of it is written, the calc's
+/// `counter` and `level` locals, the unit's done flag, and the sink its done actions go to.
+struct Block<'a, 'b> {
+    ins: Inputs<'a>,
+    /// The audio-rate gate, for `EnvGen_next_aa`.
+    gate: &'a [f32],
+    out: &'b mut [f32],
+    /// Samples written (scsynth's advancing `out` pointer, and in `EnvGen_next_aa` its `gatein`).
+    pos: usize,
+    counter: i32,
+    level: f64,
+    sample_rate: f64,
+    done: &'b mut DoneState<'a>,
+    node_ops: &'b mut NodeOpSink<'a>,
+    node_id: i32,
+}
+
+impl<'a, 'b> Block<'a, 'b> {
+    fn new(unit: &EnvGen, ctx: &'b mut ProcessCtx<'a>) -> Self {
+        Block {
+            ins: ctx.ins,
+            gate: match unit.calc {
+                calc::AA => ctx.ins.audio(EnvGen::GATE),
+                _ => &[],
+            },
+            out: ctx.outs.audio(0),
+            pos: 0,
+            counter: unit.counter,
+            level: unit.level,
+            sample_rate: ctx.own.sample_rate,
+            done: &mut ctx.done,
+            node_ops: &mut ctx.node_ops,
+            node_id: ctx.node_id,
+        }
+    }
+
+    /// scsynth's `DoneAction`, applied in order with the synth's other node operations.
+    fn done_action(&mut self, action: DoneAction) {
+        self.node_ops.done(self.node_id, action);
+    }
 }
 
 impl EnvGen {
@@ -63,171 +124,380 @@ impl EnvGen {
     const LEVEL_BIAS: usize = 2;
     const TIME_SCALE: usize = 3;
     const DONE_ACTION: usize = 4;
-    /// First envelope input: `initialLevel`, `numSegments`, `releaseNode`, `loopNode`, then segments.
-    const ENV: usize = 5;
-    const SEGMENTS: usize = 9;
+    const INIT_LEVEL: usize = 5;
+    const NUM_STAGES: usize = 6;
+    const RELEASE_NODE: usize = 7;
+    const LOOP_NODE: usize = 8;
+    /// The first segment's first input (scsynth's `kEnvGen_nodeOffset`).
+    const NODE_OFFSET: usize = 9;
 
-    /// Number of segments, clamped to the inputs actually supplied (so a malformed def cannot panic).
-    fn num_segments(&self, ins: &Inputs<'_>) -> usize {
-        let declared = get(ins, Self::ENV + 1).max(0.0) as usize;
-        let available = ins.len().saturating_sub(Self::SEGMENTS) / 4;
-        declared.min(available)
+    /// `EnvGen_initSegment`: begin the current stage from the level, lasting `dur` seconds when
+    /// `dur >= 0` (a forced release) and its scaled time otherwise.
+    fn init_segment(&mut self, b: &mut Block<'_, '_>, mut dur: f64) -> bool {
+        let offset = 4 * self.stage as i64 + Self::NODE_OFFSET as i64;
+        if offset < 0 || offset + 4 > b.ins.len() as i64 {
+            // The envelope went past the end of its inputs: `ClearUnitOutputs(unit, 1)`, `NodeEnd`.
+            b.out[0] = 0.0;
+            b.done_action(DoneAction::FreeSelf);
+            return false;
+        }
+        let offset = offset as usize;
+        let previous_end_level = self.end_level as f32;
+        if self.shape == env_shape::HOLD {
+            b.level = previous_end_level as f64;
+        }
+        let end_level = (b.ins.control(offset) * get(&b.ins, Self::LEVEL_SCALE)
+            + get(&b.ins, Self::LEVEL_BIAS)) as f64;
+        if dur < 0.0 {
+            dur = (b.ins.control(offset + 1) * get(&b.ins, Self::TIME_SCALE)) as f64;
+        }
+        self.shape = b.ins.control(offset + 2) as i32;
+        let curve = b.ins.control(offset + 3) as f64;
+        self.end_level = end_level;
+
+        // The fractional part of each stage's duration carries into the next.
+        let stage_dur = dur * b.sample_rate + self.stage_residual;
+        let counter_fractional = if 1.0 > stage_dur { 1.0 } else { stage_dur };
+        b.counter = (stage_dur as i32).max(1);
+        self.stage_residual = stage_dur - b.counter as f64;
+        if b.counter == 1 {
+            self.shape = env_shape::LINEAR;
+        }
+
+        let level = b.level;
+        match self.shape {
+            env_shape::STEP => b.level = end_level,
+            env_shape::HOLD => b.level = previous_end_level as f64,
+            env_shape::LINEAR => self.grow = (end_level - level) / counter_fractional,
+            env_shape::EXPONENTIAL => {
+                self.grow = math::powf(end_level / level, 1.0 / counter_fractional);
+            }
+            env_shape::SINE => {
+                let w = PI / counter_fractional;
+                self.a2 = (end_level + level) * 0.5;
+                self.b1 = 2.0 * math::cos(w);
+                self.y1 = (end_level - level) * 0.5;
+                self.y2 = self.y1 * math::sin(PI * 0.5 - w);
+                b.level = self.a2 - self.y1;
+            }
+            env_shape::WELCH => {
+                let w = (PI * 0.5) / counter_fractional;
+                self.b1 = 2.0 * math::cos(w);
+                if end_level >= level {
+                    self.a2 = level;
+                    self.y1 = 0.0;
+                    self.y2 = -math::sin(w) * (end_level - level);
+                } else {
+                    self.a2 = end_level;
+                    self.y1 = level - end_level;
+                    self.y2 = math::cos(w) * (level - end_level);
+                }
+                b.level = self.a2 + self.y1;
+            }
+            env_shape::CURVE if curve.abs() < 0.001 => {
+                self.shape = env_shape::LINEAR;
+                self.grow = (end_level - level) / counter_fractional;
+            }
+            env_shape::CURVE => {
+                let a1 = (end_level - level) / (1.0 - math::exp(curve));
+                self.a2 = level + a1;
+                self.b1 = a1;
+                self.grow = math::exp(curve / counter_fractional);
+            }
+            env_shape::SQUARED => {
+                self.y1 = math::sqrt(level);
+                self.y2 = math::sqrt(end_level);
+                self.grow = (self.y2 - self.y1) / counter_fractional;
+            }
+            env_shape::CUBED => {
+                self.y1 = math::powf(level, 1.0 / 3.0);
+                self.y2 = math::powf(end_level, 1.0 / 3.0);
+                self.grow = (self.y2 - self.y1) / counter_fractional;
+            }
+            _ => {}
+        }
+        true
     }
 
-    fn release_node(&self, ins: &Inputs<'_>) -> i32 {
-        get(ins, Self::ENV + 2) as i32
+    /// `check_gate`: act on the gate moving from `prev_gate` to `gate` at sample `offset`, and
+    /// return `false` when it moved the envelope.
+    fn check_gate(
+        &mut self,
+        b: &mut Block<'_, '_>,
+        prev_gate: f32,
+        gate: f32,
+        offset: i32,
+    ) -> bool {
+        if prev_gate <= 0.0 && gate > 0.0 {
+            self.stage = -1;
+            self.released = 0;
+            b.done.clear_done();
+            b.counter = offset;
+            self.stage_residual = 0.0;
+            false
+        } else if gate <= -1.0 && prev_gate > -1.0 {
+            // Forced release: jump to the last segment, overriding its duration.
+            let dur = (-gate - 1.0) as f64;
+            b.counter = ((dur * b.sample_rate) as i32).max(1).wrapping_add(offset);
+            self.stage = (get(&b.ins, Self::NUM_STAGES) - 1.0) as i32;
+            self.released = 1;
+            // scsynth passes the level by value here, so the segment start does not reach the calc.
+            let level = b.level;
+            self.init_segment(b, dur);
+            b.level = level;
+            self.stage_residual = 0.0;
+            false
+        } else if prev_gate > 0.0 && gate <= 0.0 && self.release_node >= 0 && self.released == 0 {
+            b.counter = offset;
+            self.stage = self.release_node - 1;
+            self.released = 1;
+            self.stage_residual = 0.0;
+            false
+        } else {
+            true
+        }
     }
 
-    /// `(targetLevel, time, curveType, curveValue)` for segment `i`.
-    fn segment(&self, ins: &Inputs<'_>, i: usize) -> (f64, f64, i32, f64) {
-        let base = Self::SEGMENTS + 4 * i;
-        (
-            get(ins, base) as f64,
-            get(ins, base + 1) as f64,
-            get(ins, base + 2) as i32,
-            get(ins, base + 3) as f64,
-        )
+    /// `check_gate_ar`: [`check_gate`](Self::check_gate) on the gate sample at the write position,
+    /// ending the current run at sample `i` when the gate moved the envelope.
+    fn check_gate_ar(&mut self, b: &mut Block<'_, '_>, i: i32, nsmps: &mut i32) -> bool {
+        let gate = b.gate[b.pos];
+        let result = self.check_gate(b, self.prev_gate, gate, i);
+        if !result {
+            *nsmps = i;
+        }
+        self.prev_gate = gate;
+        result
     }
 
-    /// Begin segment `i`, ramping from the current level over its (scaled) duration.
-    fn load_segment(&mut self, ins: &Inputs<'_>, i: usize, sample_rate: f64, time_scale: f64) {
-        let (target, time, curve, curve_value) = self.segment(ins, i);
-        self.seg = i as u32;
-        self.seg_start = self.level;
-        self.seg_end = target;
-        self.seg_dur = (time * time_scale * sample_rate).max(1.0);
-        self.seg_curve = curve;
-        self.seg_curve_value = curve_value;
-        self.pos = 0.0;
+    /// `EnvGen_nextSegment`: move on from a finished stage.
+    fn next_segment(&mut self, b: &mut Block<'_, '_>) -> bool {
+        let num_stages = get(&b.ins, Self::NUM_STAGES) as i32;
+        let next = self.stage.wrapping_add(1);
+        if next >= num_stages {
+            // The last stage is complete; `perform` has yet to write the current level.
+            b.counter = i32::MAX;
+            self.shape = env_shape::STEP;
+            b.done.mark_done();
+            b.done_action(DoneAction::from_code(get(&b.ins, Self::DONE_ACTION)));
+        } else if self.stage == NOT_STARTED {
+            b.counter = i32::MAX;
+        } else if next == get(&b.ins, Self::RELEASE_NODE) as i32 && self.released == 0 {
+            let loop_node = get(&b.ins, Self::LOOP_NODE) as i32;
+            if loop_node >= 0 && loop_node < num_stages {
+                self.stage = loop_node;
+                return self.init_segment(b, -1.0);
+            }
+            b.counter = i32::MAX;
+            self.shape = env_shape::SUSTAIN;
+            b.level = self.end_level;
+        } else {
+            self.stage = next;
+            return self.init_segment(b, -1.0);
+        }
+        true
+    }
+
+    /// `EnvGen_perform`: write up to `nsmps` samples of the current shape, checking the audio-rate
+    /// gate before each one when `aa`.
+    fn perform(&mut self, b: &mut Block<'_, '_>, nsmps: &mut i32, aa: bool) {
+        let grow = self.grow;
+        let (a2, mut b1, mut y1, mut y2) = (self.a2, self.b1, self.y1, self.y2);
+        match self.shape {
+            env_shape::STEP | env_shape::HOLD | env_shape::SUSTAIN => {
+                self.run(b, nsmps, aa, |_| {});
+            }
+            env_shape::LINEAR => self.run(b, nsmps, aa, |l| *l += grow),
+            env_shape::EXPONENTIAL => self.run(b, nsmps, aa, |l| *l *= grow),
+            env_shape::SINE => {
+                self.run(b, nsmps, aa, |l| {
+                    let y0 = b1 * y1 - y2;
+                    *l = a2 - y0;
+                    y2 = y1;
+                    y1 = y0;
+                });
+                self.y1 = y1;
+                self.y2 = y2;
+            }
+            env_shape::WELCH => {
+                self.run(b, nsmps, aa, |l| {
+                    let y0 = b1 * y1 - y2;
+                    *l = a2 + y0;
+                    y2 = y1;
+                    y1 = y0;
+                });
+                self.y1 = y1;
+                self.y2 = y2;
+            }
+            env_shape::CURVE => {
+                self.run(b, nsmps, aa, |l| {
+                    b1 *= grow;
+                    *l = a2 - b1;
+                });
+                self.b1 = b1;
+            }
+            env_shape::SQUARED => {
+                self.run(b, nsmps, aa, |l| {
+                    y1 += grow;
+                    *l = y1 * y1;
+                });
+                self.y1 = y1;
+            }
+            env_shape::CUBED => {
+                self.run(b, nsmps, aa, |l| {
+                    y1 += grow;
+                    y1 = if y1 > 0.0 { y1 } else { 0.0 };
+                    *l = y1 * y1 * y1;
+                });
+                self.y1 = y1;
+            }
+            _ => {}
+        }
+    }
+
+    /// The loop of each `EnvGen_perform` shape: check the gate, write the level, advance it.
+    fn run(
+        &mut self,
+        b: &mut Block<'_, '_>,
+        nsmps: &mut i32,
+        aa: bool,
+        mut advance: impl FnMut(&mut f64),
+    ) {
+        let mut i = 0;
+        while i < *nsmps {
+            if aa && !self.check_gate_ar(b, i, nsmps) {
+                break;
+            }
+            b.out[b.pos] = b.level as f32;
+            b.pos += 1;
+            advance(&mut b.level);
+            i += 1;
+        }
+    }
+
+    /// `EnvGen_next_k`.
+    fn next_k(&mut self, b: &mut Block<'_, '_>) {
+        let gate = get(&b.ins, Self::GATE);
+        self.check_gate(b, self.prev_gate, gate, 0);
+        self.prev_gate = gate;
+        if b.counter <= 0 && !self.next_segment(b) {
+            return;
+        }
+        self.perform(b, &mut 1, false);
+        if b.done.is_self_done() {
+            b.level = self.end_level;
+        }
+        self.level = b.level;
+        self.counter = b.counter - 1;
+    }
+
+    /// `EnvGen_next_ak`, or `EnvGen_next_ak_nova` when `nova`.
+    fn next_ak(&mut self, b: &mut Block<'_, '_>, nova: bool) {
+        let n = b.out.len() as i32;
+        let gate = get(&b.ins, Self::GATE);
+        self.check_gate(b, self.prev_gate, gate, 0);
+        self.prev_gate = gate;
+        let mut remain = n;
+        if nova && b.counter > n {
+            let filled = match self.shape {
+                env_shape::STEP | env_shape::HOLD | env_shape::SUSTAIN => {
+                    b.out.fill(b.level as f32);
+                    true
+                }
+                env_shape::LINEAR => {
+                    set_slope_vec(b.out, b.level as f32, self.grow as f32);
+                    b.level += n as f64 * self.grow;
+                    true
+                }
+                env_shape::EXPONENTIAL => {
+                    set_exp_vec(b.out, b.level as f32, self.grow as f32);
+                    b.level *= sc_powi(self.grow, n as u32);
+                    true
+                }
+                _ => false,
+            };
+            if filled {
+                remain = 0;
+                b.counter -= n;
+            }
+        }
+        while remain != 0 {
+            if b.counter <= 0 {
+                if !self.next_segment(b) {
+                    return;
+                }
+                if b.done.is_self_done() {
+                    // The last stage ended: write the level it reached, then hold its end level.
+                    self.perform(b, &mut 1, false);
+                    b.level = self.end_level;
+                    remain -= 1;
+                }
+            }
+            let mut nsmps = remain.min(b.counter);
+            self.perform(b, &mut nsmps, false);
+            remain -= nsmps;
+            b.counter -= nsmps;
+        }
+        self.level = b.level;
+        self.counter = b.counter;
+    }
+
+    /// `EnvGen_next_aa`.
+    fn next_aa(&mut self, b: &mut Block<'_, '_>) {
+        let mut remain = b.out.len() as i32;
+        while remain != 0 {
+            if b.counter <= 0 && !self.next_segment(b) {
+                return;
+            }
+            let mut nsmps = remain.min(b.counter);
+            self.perform(b, &mut nsmps, true);
+            remain -= nsmps;
+            b.counter -= nsmps;
+        }
+        self.level = b.level;
+        self.counter = b.counter;
     }
 }
 
 impl Unit for EnvGen {
+    /// `EnvGen_Ctor`: run `EnvGen_next_k` for one sample, then restore the initial conditions,
+    /// keeping that sample's counter (`m_counter + 1`) and done flag.
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        crate::unit::calc_and_restore(self, ctx)
+        let ins = ctx.ins;
+        let init_level = (get(&ins, Self::INIT_LEVEL) * get(&ins, Self::LEVEL_SCALE)
+            + get(&ins, Self::LEVEL_BIAS)) as f64;
+        let release_node = get(&ins, Self::RELEASE_NODE) as i32;
+        // A first segment of shape hold starts at its own (unscaled) level.
+        let hold = get(&ins, Self::NODE_OFFSET + 2) as i32 == env_shape::HOLD;
+        let start = if hold {
+            get(&ins, Self::NODE_OFFSET) as f64
+        } else {
+            init_level
+        };
+        let restore = |unit: &mut Self| {
+            unit.end_level = init_level;
+            unit.level = start;
+            unit.stage = NOT_STARTED;
+            unit.shape = env_shape::HOLD;
+            unit.prev_gate = 0.0;
+            unit.released = 0;
+            unit.release_node = release_node;
+            unit.stage_residual = 0.0;
+        };
+        restore(self);
+        self.counter = 0;
+        self.next_k(&mut Block::new(&*self, ctx));
+        restore(self);
+        self.counter += 1;
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let gate = ctx.ins.control(Self::GATE);
-        let level_scale = ctx.ins.control(Self::LEVEL_SCALE) as f64;
-        let level_bias = ctx.ins.control(Self::LEVEL_BIAS) as f64;
-        let time_scale = (ctx.ins.control(Self::TIME_SCALE) as f64).max(0.0);
-        let done_action = DoneAction::from_code(ctx.ins.control(Self::DONE_ACTION));
-        let sample_rate = ctx.own.sample_rate;
-        let num_segments = self.num_segments(&ctx.ins);
-        let release_node = self.release_node(&ctx.ins);
-
-        if self.started == 0 {
-            self.level = get(&ctx.ins, Self::ENV) as f64; // initialLevel
-            if num_segments > 0 {
-                self.load_segment(&ctx.ins, 0, sample_rate, time_scale);
-                self.phase = phase::ATTACK;
-            } else {
-                self.phase = phase::DONE;
-            }
-            self.prev_gate = gate;
-            self.started = 1;
-        }
-
-        // scsynth's `check_gate`, evaluated once per block (the gate is read at control rate;
-        // per-sample audio-rate gate checking is not modelled):
-        //
-        // 1. A rising gate (`<= 0` to `> 0`) *retriggers*: restart at segment 0 ramping from the
-        //    current level (no jump), clearing done-ness so a fresh done action can fire.
-        // 2. A gate falling to `<= -1` *force-releases*: a synthesized linear segment from the
-        //    current level to the envelope's final level over `|gate| - 1` seconds (unscaled by
-        //    `timeScale`, as in scsynth), regardless of the release node.
-        // 3. A gate falling to `<= 0` begins the normal release: jump straight to the release
-        //    segment (the segment leaving the release node), ramping down from wherever the
-        //    envelope currently sits (scsynth sets the stage to `releaseNode - 1` and the next
-        //    step advances it).
-        if self.prev_gate <= 0.0 && gate > 0.0 {
-            if num_segments > 0 {
-                self.load_segment(&ctx.ins, 0, sample_rate, time_scale);
-                self.phase = phase::ATTACK;
-                self.fired = 0;
-                ctx.done.clear_done();
-            }
-        } else if gate <= -1.0
-            && self.prev_gate > -1.0
-            && matches!(self.phase, phase::ATTACK | phase::SUSTAIN)
-        {
-            let final_level = if num_segments > 0 {
-                self.segment(&ctx.ins, num_segments - 1).0
-            } else {
-                self.level
-            };
-            self.seg = num_segments as u32; // past the last segment: completion goes to DONE
-            self.seg_start = self.level;
-            self.seg_end = final_level;
-            self.seg_dur = ((-gate - 1.0) as f64 * sample_rate).max(1.0);
-            self.seg_curve = 1; // linear
-            self.seg_curve_value = 0.0;
-            self.pos = 0.0;
-            self.phase = phase::RELEASE;
-        } else if self.prev_gate > 0.0
-            && gate <= 0.0
-            && release_node >= 0
-            && matches!(self.phase, phase::ATTACK | phase::SUSTAIN)
-        {
-            let release_seg = release_node as usize;
-            if release_seg < num_segments {
-                self.load_segment(&ctx.ins, release_seg, sample_rate, time_scale);
-                self.phase = phase::RELEASE;
-            } else {
-                self.phase = phase::DONE;
-            }
-        }
-        self.prev_gate = gate;
-
-        for o in ctx.outs.audio(0).iter_mut() {
-            match self.phase {
-                phase::ATTACK | phase::RELEASE => {
-                    let t = (self.pos / self.seg_dur).min(1.0);
-                    self.level = shape(
-                        self.seg_curve,
-                        self.seg_curve_value,
-                        self.seg_start,
-                        self.seg_end,
-                        t,
-                    );
-                    *o = (self.level * level_scale + level_bias) as f32;
-                    self.pos += 1.0;
-                    if self.pos >= self.seg_dur {
-                        self.level = self.seg_end;
-                        // Sustain once the segment *arriving* at the release node finishes, i.e. the
-                        // just-completed segment is `releaseNode - 1` (scsynth's `m_stage + 1 ==
-                        // releaseNode`). Hold there, still gated, until the gate falls.
-                        let reached_release_node =
-                            release_node >= 0 && self.seg as usize + 1 == release_node as usize;
-                        if self.phase == phase::ATTACK && reached_release_node {
-                            self.phase = phase::SUSTAIN;
-                        } else if self.seg as usize + 1 < num_segments {
-                            self.load_segment(
-                                &ctx.ins,
-                                self.seg as usize + 1,
-                                sample_rate,
-                                time_scale,
-                            );
-                        } else {
-                            self.phase = phase::DONE;
-                            if self.fired == 0 {
-                                self.fired = 1;
-                                ctx.node_ops.done(ctx.node_id, done_action);
-                            }
-                        }
-                    }
-                }
-                // Sustain, Done, or any unexpected tag: hold the current level.
-                _ => {
-                    *o = (self.level * level_scale + level_bias) as f32;
-                }
-            }
-        }
-        // Mark the unit done (scsynth's `mDone`) once the envelope reaches its end, regardless of the
-        // done *action* - so a `Done`/`FreeSelfWhenDone` watcher observes completion even at code 0.
-        if self.phase == phase::DONE {
-            ctx.done.mark_done();
+        let mut b = Block::new(&*self, ctx);
+        match self.calc {
+            calc::K => self.next_k(&mut b),
+            calc::AA => self.next_aa(&mut b),
+            c => self.next_ak(&mut b, c == calc::AK_NOVA),
         }
         DoneAction::Nothing
     }
@@ -237,23 +507,62 @@ impl Unit for EnvGen {
 pub struct EnvGenCtor;
 
 impl UnitDef for EnvGenCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        let calc = match ctx.rate {
+            Rate::Audio if ctx.input_rates.first() == Some(&Rate::Audio) => calc::AA,
+            // `sc::is_aligned(BUFLENGTH, 16)`.
+            Rate::Audio if ctx.audio.block_size.is_multiple_of(16) => calc::AK_NOVA,
+            Rate::Audio => calc::AK,
+            _ => calc::K,
+        };
+        // One `EnvGen_next_aa` sample can end a stage, force a release past the inputs
+        // (`NodeEnd`) and end the stage after it.
         Ok(unit_spec(EnvGen {
-            level: 0.0,
-            pos: 0.0,
-            seg_dur: 1.0,
-            seg_start: 0.0,
-            seg_end: 0.0,
-            seg_curve_value: 0.0,
-            prev_gate: 0.0,
-            seg_curve: 1,
-            seg: 0,
-            phase: phase::ATTACK,
-            started: 0,
-            fired: 0,
+            calc,
+            ..Zeroable::zeroed()
         })
-        .with_node_ops(1))
+        .with_node_ops(3))
     }
+}
+
+/// nova-simd's `set_slope_vec_simd` as its NEON build computes it: four lanes from `set_slope`
+/// (`start`, `start + slope`, `start + slope + slope`, `start + slope + slope + slope`), each
+/// stepped by `4 * slope` every four samples. Its SSE build sums the third lane as
+/// `start + (slope + slope)`, so the two can differ in the last bit.
+fn set_slope_vec(out: &mut [f32], start: f32, slope: f32) {
+    let s1 = start + slope;
+    let s2 = s1 + slope;
+    let mut lanes = [start, s1, s2, s2 + slope];
+    for chunk in out.as_chunks_mut::<4>().0 {
+        *chunk = lanes;
+        lanes = lanes.map(|l| l + 4.0 * slope);
+    }
+}
+
+/// nova-simd's `set_exp_vec_simd`: four lanes from `set_exp` (`start`, `start * curve`, ...),
+/// each multiplied by `curve * (curve * (curve * curve))` every four samples.
+fn set_exp_vec(out: &mut [f32], start: f32, curve: f32) {
+    let s1 = start * curve;
+    let s2 = s1 * curve;
+    let mut lanes = [start, s1, s2, s2 * curve];
+    let step = curve * (curve * (curve * curve));
+    for chunk in out.as_chunks_mut::<4>().0 {
+        *chunk = lanes;
+        lanes = lanes.map(|l| l * step);
+    }
+}
+
+/// scsynth's `sc_powi`: `x` to the power `n` by repeated squaring.
+fn sc_powi(mut x: f64, mut n: u32) -> f64 {
+    let mut z = 1.0;
+    while n != 0 {
+        if n & 1 != 0 {
+            z *= x;
+        }
+        n >>= 1;
+        x *= x;
+    }
+    z
 }
 
 /// Read input `i` as a single value, or 0.0 if the unit was built with fewer inputs.

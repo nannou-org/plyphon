@@ -406,6 +406,11 @@ impl<'a> DoneState<'a> {
         *self.own = 0;
     }
 
+    /// Whether this unit is marked done (scsynth's `unit->mDone`).
+    pub fn is_self_done(&self) -> bool {
+        *self.own != 0
+    }
+
     /// Whether calc unit `index` has finished (scsynth's `src->mDone`). Out of range reads `false`.
     pub fn is_done(&self, index: usize) -> bool {
         self.flags.get(index).is_some_and(|&flag| flag != 0)
