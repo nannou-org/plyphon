@@ -800,6 +800,28 @@ impl Controller {
         })
     }
 
+    /// Prepare a partitioned convolution IR from live buffer samples (scsynth's
+    /// `/b_gen "PreparePartConv"`).
+    #[cfg(feature = "fft")]
+    pub fn buffer_prepare_part_conv(
+        &mut self,
+        dst: usize,
+        src: usize,
+        fft_size: usize,
+    ) -> Result<(), QueueFull> {
+        // scfft_create refuses sizes outside its range. Non-power-of-two sizes can overrun the
+        // frame in scsynth's FFT, and sizes below two also make its partition divisor zero.
+        if !plyphon_dsp::fft::is_supported_size(fft_size) {
+            return Ok(());
+        }
+        let workspace = Box::new(Buffer::zeroed(fft_size, 1, 0.0));
+        self.send(Command::PreparePartConv {
+            dst,
+            src,
+            workspace,
+        })
+    }
+
     /// Splice `src` into the live buffer at `index`, starting at flat (interleaved) index `dst_start`,
     /// leaving the buffer's dimensions unchanged (scsynth's `/b_read` into an already-allocated
     /// buffer). The buffer stays in place; `src` is copied in (clamped to both buffers) then trashed

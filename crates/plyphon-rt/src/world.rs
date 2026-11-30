@@ -727,6 +727,15 @@ impl World {
                 }
                 self.trash(Trash::BufferGenArgs(args));
             }
+            #[cfg(feature = "fft")]
+            Command::PreparePartConv {
+                dst,
+                src,
+                mut workspace,
+            } => {
+                self.prepare_part_conv(dst, src, workspace.data_mut());
+                self.trash(Trash::Buffer(workspace));
+            }
             Command::WriteBufferRegion {
                 index,
                 dst_start,
@@ -1150,6 +1159,46 @@ impl World {
         );
     }
 
+    /// PartitionedConvolution.cpp's PreparePartConv. It uses the source's frame count but reads
+    /// flat samples, and falls back to buffer zero for a source index outside the table.
+    #[cfg(feature = "fft")]
+    fn prepare_part_conv(&mut self, dst: usize, src: usize, frame: &mut [f32]) {
+        let capacity = self.buffers.capacity();
+        let src = if src < capacity { src } else { 0 };
+        let dst = if dst < capacity { dst } else { 0 };
+        let Some(source) = self.buffers.get(src) else {
+            return;
+        };
+        let source_frames = source.num_frames();
+        let fft_size = frame.len();
+        let hop = fft_size / 2;
+        for (partition, start) in (0..source_frames).step_by(hop).enumerate() {
+            let end = (start + hop).min(source_frames);
+            // Read before each write, including when the source and destination are the same.
+            let Some(samples) = self
+                .buffers
+                .get(src)
+                .and_then(|buffer| buffer.data().get(start..end))
+            else {
+                // An invalid source layout would read past its sample storage in scsynth.
+                break;
+            };
+            frame[..samples.len()].copy_from_slice(samples);
+            frame[end - start..].fill(0.0);
+
+            let out = partition * fft_size;
+            let Some(spectrum) = self
+                .buffers
+                .get_mut(dst)
+                .and_then(|buffer| buffer.data_mut().get_mut(out..out + fft_size))
+            else {
+                // scsynth writes past an undersized destination. Keep only complete spectra.
+                break;
+            };
+            self.fft.forward(fft_size, frame, spectrum);
+        }
+    }
+
     /// Route any heap a discarded scheduled command owns to the trash ring before the command is
     /// dropped, so clearing the scheduler (`/clearSched`) never frees a `Box` on the audio thread.
     /// Buffer commands and synth creation can carry heap allocations. Other commands are flat or
@@ -1161,6 +1210,8 @@ impl World {
             Command::CueRecording { recording, .. } => self.trash(Trash::Recording(recording)),
             Command::WriteBuffer { recording, .. } => self.trash(Trash::Recording(recording)),
             Command::WriteBufferRegion { src, .. } => self.trash(Trash::Buffer(src)),
+            #[cfg(feature = "fft")]
+            Command::PreparePartConv { workspace, .. } => self.trash(Trash::Buffer(workspace)),
             Command::GenerateBuffer { args, .. } => self.trash(Trash::BufferGenArgs(args)),
             Command::AddSynth { aux, .. } => self.retire_aux(aux),
             Command::DefineGraphDef {

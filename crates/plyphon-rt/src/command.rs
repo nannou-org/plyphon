@@ -252,6 +252,16 @@ pub enum Command {
         /// Partial parameters, allocated off the audio thread.
         args: Box<[f32]>,
     },
+    /// Write the partition spectra of buffer `src` in-place into buffer `dst`.
+    #[cfg(feature = "fft")]
+    PreparePartConv {
+        /// Destination spectral buffer.
+        dst: usize,
+        /// Source impulse response buffer.
+        src: usize,
+        /// One FFT frame, allocated by the controller and retired off the audio thread.
+        workspace: Box<Buffer>,
+    },
     /// Splice `src`'s samples into the live buffer at `index`, starting at flat (interleaved) index
     /// `dst_start`, leaving the buffer's dimensions unchanged (scsynth's `/b_read` into an
     /// already-allocated buffer). The World copies `src` into place (clamped to both buffers), then

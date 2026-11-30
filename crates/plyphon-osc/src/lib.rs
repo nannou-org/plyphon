@@ -2509,6 +2509,10 @@ impl OscDispatcher {
                 .ok_or(OscError::BadArguments("b_gen expects a gen name"))?,
         )?;
         let gen_args = &args[2..];
+        #[cfg(feature = "fft")]
+        if gen_name == "PreparePartConv" {
+            return self.b_gen_prepare_part_conv(controller, bufnum, gen_args);
+        }
         if gen_name == "copy" {
             return self.b_gen_copy(controller, bufnum, gen_args);
         }
@@ -2526,6 +2530,26 @@ impl OscDispatcher {
             .collect();
         controller
             .buffer_generate(bufnum as u32 as usize, generator, flags, floats)
+            .map_err(|_| OscError::QueueFull)?;
+        self.done("/b_gen", bufnum);
+        Ok(())
+    }
+
+    /// `/b_gen <buf> "PreparePartConv" <srcBuf> <fftSize>` reads the live source samples.
+    #[cfg(feature = "fft")]
+    fn b_gen_prepare_part_conv(
+        &mut self,
+        controller: &mut Controller,
+        bufnum: i32,
+        args: &[OscType],
+    ) -> Result<(), OscError> {
+        let [src, fft_size] = core::array::from_fn(|i| args.get(i).map_or(0, b_gen_int));
+        controller
+            .buffer_prepare_part_conv(
+                bufnum as u32 as usize,
+                src as u32 as usize,
+                fft_size as usize,
+            )
             .map_err(|_| OscError::QueueFull)?;
         self.done("/b_gen", bufnum);
         Ok(())
