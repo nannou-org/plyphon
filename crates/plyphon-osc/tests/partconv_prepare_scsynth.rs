@@ -30,26 +30,46 @@ fn prepare_part_conv_reads_flat_samples_and_leaves_the_destination_tail() {
     send("/b_fill", vec![Int(1), Int(0), Int(18), Float(99.)]);
     send(
         "/b_gen",
-        vec![Int(1), String("PreparePartConv".into()), Int(i32::MAX), Int(8)],
+        vec![
+            Int(1),
+            String("PreparePartConv".into()),
+            Int(i32::MAX),
+            Int(8),
+        ],
     );
     send("/b_getn", vec![Int(1), Int(0), Int(18)]);
+    // geti truncates a float bufnum. Ten floats hold one spectrum and the start of the next.
+    send("/b_alloc", vec![Int(2), Int(10), Int(1)]);
+    send(
+        "/b_gen",
+        vec![Float(2.), String("PreparePartConv".into()), Int(0), Int(8)],
+    );
+    send("/b_getn", vec![Int(2), Int(0), Int(10)]);
     world.fill(&mut block, 1);
     while let Some(reply) = nrt.poll_reply() {
         osc.reply(&controller, reply);
     }
     let replies = osc.take_replies();
-    assert!(replies.iter().any(|packet| matches!(
-        packet,
-        OscPacket::Message(message) if message.addr == "/done"
-            && message.args == [String("/b_gen".into()), Int(1)]
-    )));
-    let samples = replies
-        .into_iter()
-        .find_map(|packet| match packet {
-            OscPacket::Message(message) if message.addr == "/b_setn" => Some(message.args),
-            _ => None,
-        })
-        .unwrap();
+    for buf in [1, 2] {
+        assert!(replies.iter().any(|packet| matches!(
+            packet,
+            OscPacket::Message(message) if message.addr == "/done"
+                && message.args == [String("/b_gen".into()), Int(buf)]
+        )));
+    }
+    let samples = |buf| {
+        replies
+            .iter()
+            .find_map(|packet| match packet {
+                OscPacket::Message(message)
+                    if message.addr == "/b_setn" && message.args[0] == Int(buf) =>
+                {
+                    Some(&message.args[3..])
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
 
     // PreparePartConv at ad64eee with FFTW. An out-of-range source falls back to zero. Five frames,
     // even in stereo, means five flat samples and a zero-padded second partition.
@@ -74,11 +94,13 @@ fn prepare_part_conv_reads_flat_samples_and_leaves_the_destination_tail() {
         99.,
         99.,
     ];
-    assert_eq!(samples.len(), 3 + expected.len());
-    for (sample, want) in samples[3..].iter().zip(expected) {
-        assert!(
-            matches!(sample, Float(actual) if (actual - want).abs() < 1e-6),
-            "{sample:?} != {want}"
-        );
+    for (buf, expected) in [(1, &expected[..]), (2, &expected[..10])] {
+        assert_eq!(samples(buf).len(), expected.len());
+        for (sample, want) in samples(buf).iter().zip(expected) {
+            assert!(
+                matches!(sample, Float(actual) if (actual - want).abs() < 1e-6),
+                "{sample:?} != {want}"
+            );
+        }
     }
 }
