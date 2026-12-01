@@ -134,8 +134,12 @@ impl EnvGen {
     /// `EnvGen_initSegment`: begin the current stage from the level, lasting `dur` seconds when
     /// `dur >= 0` (a forced release) and its scaled time otherwise.
     fn init_segment(&mut self, b: &mut Block<'_, '_>, mut dur: f64) -> bool {
-        let offset = 4 * self.stage as i64 + Self::NODE_OFFSET as i64;
-        if offset < 0 || offset + 4 > b.ins.len() as i64 {
+        // `(m_stage << 2) + kEnvGen_nodeOffset` wraps in `int`; the bound check compares unsigned.
+        let offset = self
+            .stage
+            .wrapping_shl(2)
+            .wrapping_add(Self::NODE_OFFSET as i32);
+        if offset < 0 || offset.wrapping_add(4) as u32 > b.ins.len() as u32 {
             // The envelope went past the end of its inputs: `ClearUnitOutputs(unit, 1)`, `NodeEnd`.
             b.out[0] = 0.0;
             b.done_action(DoneAction::FreeSelf);
@@ -151,14 +155,14 @@ impl EnvGen {
         if dur < 0.0 {
             dur = (b.ins.control(offset + 1) * get(&b.ins, Self::TIME_SCALE)) as f64;
         }
-        self.shape = b.ins.control(offset + 2) as i32;
+        self.shape = cvtt(b.ins.control(offset + 2) as f64);
         let curve = b.ins.control(offset + 3) as f64;
         self.end_level = end_level;
 
         // The fractional part of each stage's duration carries into the next.
         let stage_dur = dur * b.sample_rate + self.stage_residual;
         let counter_fractional = if 1.0 > stage_dur { 1.0 } else { stage_dur };
-        b.counter = (stage_dur as i32).max(1);
+        b.counter = cvtt(stage_dur).max(1);
         self.stage_residual = stage_dur - b.counter as f64;
         if b.counter == 1 {
             self.shape = env_shape::LINEAR;
@@ -238,8 +242,8 @@ impl EnvGen {
         } else if gate <= -1.0 && prev_gate > -1.0 {
             // Forced release: jump to the last segment, overriding its duration.
             let dur = (-gate - 1.0) as f64;
-            b.counter = ((dur * b.sample_rate) as i32).max(1).wrapping_add(offset);
-            self.stage = (get(&b.ins, Self::NUM_STAGES) - 1.0) as i32;
+            b.counter = cvtt(dur * b.sample_rate).max(1).wrapping_add(offset);
+            self.stage = cvtt((get(&b.ins, Self::NUM_STAGES) - 1.0) as f64);
             self.released = 1;
             // scsynth passes the level by value here, so the segment start does not reach the calc.
             let level = b.level;
@@ -272,7 +276,7 @@ impl EnvGen {
 
     /// `EnvGen_nextSegment`: move on from a finished stage.
     fn next_segment(&mut self, b: &mut Block<'_, '_>) -> bool {
-        let num_stages = get(&b.ins, Self::NUM_STAGES) as i32;
+        let num_stages = cvtt(get(&b.ins, Self::NUM_STAGES) as f64);
         let next = self.stage.wrapping_add(1);
         if next >= num_stages {
             // The last stage is complete; `perform` has yet to write the current level.
@@ -282,8 +286,8 @@ impl EnvGen {
             b.done_action(DoneAction::from_code(get(&b.ins, Self::DONE_ACTION)));
         } else if self.stage == NOT_STARTED {
             b.counter = i32::MAX;
-        } else if next == get(&b.ins, Self::RELEASE_NODE) as i32 && self.released == 0 {
-            let loop_node = get(&b.ins, Self::LOOP_NODE) as i32;
+        } else if next == cvtt(get(&b.ins, Self::RELEASE_NODE) as f64) && self.released == 0 {
+            let loop_node = cvtt(get(&b.ins, Self::LOOP_NODE) as f64);
             if loop_node >= 0 && loop_node < num_stages {
                 self.stage = loop_node;
                 return self.init_segment(b, -1.0);
@@ -466,7 +470,7 @@ impl Unit for EnvGen {
         let ins = ctx.ins;
         let init_level = (get(&ins, Self::INIT_LEVEL) * get(&ins, Self::LEVEL_SCALE)
             + get(&ins, Self::LEVEL_BIAS)) as f64;
-        let release_node = get(&ins, Self::RELEASE_NODE) as i32;
+        let release_node = cvtt(get(&ins, Self::RELEASE_NODE) as f64);
         // A first segment of shape hold starts at its own (unscaled) level.
         let hold = get(&ins, Self::NODE_OFFSET + 2) as i32 == env_shape::HOLD;
         let start = if hold {
@@ -525,14 +529,12 @@ impl UnitDef for EnvGenCtor {
     }
 }
 
-/// nova-simd's `set_slope_vec_simd` as its NEON build computes it: four lanes from `set_slope`
-/// (`start`, `start + slope`, `start + slope + slope`, `start + slope + slope + slope`), each
-/// stepped by `4 * slope` every four samples. Its SSE build sums the third lane as
-/// `start + (slope + slope)`, so the two can differ in the last bit.
+/// nova-simd's `set_slope_vec_simd` as its SSE build (x86-64) computes it: four lanes from
+/// `set_slope` (`start`, `start + slope`, `start + slope2`, `start + slope2 + slope` with
+/// `slope2 = slope + slope`), each stepped by `4 * slope` every four samples.
 fn set_slope_vec(out: &mut [f32], start: f32, slope: f32) {
-    let s1 = start + slope;
-    let s2 = s1 + slope;
-    let mut lanes = [start, s1, s2, s2 + slope];
+    let slope2 = slope + slope;
+    let mut lanes = [start, start + slope, start + slope2, start + slope2 + slope];
     for chunk in out.as_chunks_mut::<4>().0 {
         *chunk = lanes;
         lanes = lanes.map(|l| l + 4.0 * slope);
@@ -549,6 +551,16 @@ fn set_exp_vec(out: &mut [f32], start: f32, curve: f32) {
     for chunk in out.as_chunks_mut::<4>().0 {
         *chunk = lanes;
         lanes = lanes.map(|l| l * step);
+    }
+}
+
+/// A C `(int)` cast as x86-64 `cvttsd2si` computes it: truncation, or `INT_MIN` for NaN and for
+/// values outside the `i32` range (Rust's `as` saturates instead).
+fn cvtt(x: f64) -> i32 {
+    if x > -2_147_483_649.0 && x < 2_147_483_648.0 {
+        x as i32
+    } else {
+        i32::MIN
     }
 }
 
