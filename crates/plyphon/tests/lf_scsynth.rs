@@ -107,7 +107,7 @@ fn digest(name: &str, rate: Rate, ins: &[In], blocks: usize) -> u64 {
 fn lf_oscillators_match_scsynth() {
     use Rate::{Audio as Ar, Control as Kr};
     #[rustfmt::skip]
-    let cases: [(&str, Rate, &[In], usize, u64); 32] = [
+    let cases: [(&str, Rate, &[In], usize, u64); 33] = [
         ("LFPulse", Ar, &[C(1000.0), C(0.0), C(0.5)], 4, 0x7684e2bf546bb725),
         ("LFPulse", Ar, &[A(0), C(0.6), P(&[0.5, 0.5, 0.8, 0.2])], 8, 0x5ccf9ef094054b25),
         ("LFPulse", Ar, &[P(&[700.0, 700.0, 1500.0, -300.0]), C(1.5), C(0.7)], 6, 0x9aeea89405ee8125),
@@ -136,6 +136,7 @@ fn lf_oscillators_match_scsynth() {
         ("Impulse", Ar, &[A(1), A(2)], 8, 0x4e5a9cde01054b25),
         ("Impulse", Ar, &[A(0), C(0.5)], 6, 0x3b9509bb59ee8125),
         ("Impulse", Kr, &[P(&[20.0, 20.0, 37.0]), C(0.0)], 60, 0x5899a52bd8b4ac55),
+        ("Impulse", Ar, &[C(0.0), C(f32::NAN)], 2, 0x8421ae126c7ced25),
         ("LFGauss", Ar, &[P(&[0.004, 0.004, 0.002]), C(0.2), C(0.1), P(&[1.0, 1.0, 1.0, 0.0]), C(0.0)], 10, 0xbdbf971e1a80e60c),
         ("LFGauss", Ar, &[A(3), C(0.15), C(-0.3), C(1.0), C(0.0)], 8, 0x17c4230077573880),
         ("LFGauss", Ar, &[A(3), A(4), C(0.0), C(1.0), C(0.0)], 8, 0x5ce7f5528b96c0e3),

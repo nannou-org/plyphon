@@ -258,26 +258,24 @@ impl Impulse {
 }
 
 /// scsynth's `Impulse_testWrapPhase`: wraps `phase` back into `[0, 1]` once it passes the end its
-/// increment heads for, returning 1 when it did.
+/// increment heads for, returning 1 when it did. A NaN `phase` fails both tests and never fires.
 fn test_wrap_phase(prev_inc: f64, phase: &mut f64) -> f32 {
     if prev_inc < 0.0 {
-        if *phase > 0.0 {
-            return 0.0;
-        }
-        *phase += 1.0;
         if *phase <= 0.0 {
-            *phase -= math::ceil(*phase);
+            *phase += 1.0;
+            if *phase <= 0.0 {
+                *phase -= math::ceil(*phase);
+            }
+            return 1.0;
         }
-    } else {
-        if *phase < 1.0 {
-            return 0.0;
-        }
+    } else if *phase >= 1.0 {
         *phase -= 1.0;
         if *phase >= 1.0 {
             *phase -= math::floor(*phase);
         }
+        return 1.0;
     }
-    1.0
+    0.0
 }
 
 impl Unit for Impulse {
