@@ -85,6 +85,12 @@ fn ienvgen_matches_scsynth() {
     let held = shapes(kr, Some(&holds), 0.0);
     assert_eq!(held, 0x4ae2509296b1c866, "kr holds");
 
+    // A curve past `int`, a NaN curve and a NaN shape truncate to x86-64's `INT_MIN`.
+    #[rustfmt::skip]
+    let casts = [0.5, 5.0, 3e9, 1.0, 0.5, 5.0, f32::NAN, 0.0, 0.5, f32::NAN, 0.0, 1.0];
+    let cast = digest(kr, Some(&[0.25, 0.75, 1.25]), [0.0, 0.0, 3.0, 1.5], &casts);
+    assert_eq!(cast, 0x5a5d5de7fb8f2fb7, "int casts");
+
     // A billion segments overflows the allocation size and silences the unit.
     let oversized = digest(
         ar,
