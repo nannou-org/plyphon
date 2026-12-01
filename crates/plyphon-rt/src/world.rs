@@ -1162,7 +1162,8 @@ impl World {
     /// PartitionedConvolution.cpp's PreparePartConv. It uses the source's frame count but reads
     /// flat samples, and falls back to buffer zero for a source index outside the table.
     #[cfg(feature = "fft")]
-    fn prepare_part_conv(&mut self, dst: usize, src: usize, frame: &mut [f32]) {
+    fn prepare_part_conv(&mut self, dst: usize, src: usize, workspace: &mut [f32]) {
+        let (frame, spectrum) = workspace.split_at_mut(workspace.len() / 2);
         let capacity = self.buffers.capacity();
         let src = if src < capacity { src } else { 0 };
         let dst = if dst < capacity { dst } else { 0 };
@@ -1187,15 +1188,20 @@ impl World {
             frame[end - start..].fill(0.0);
 
             let out = partition * fft_size;
-            let Some(spectrum) = self
+            let Some(target) = self
                 .buffers
                 .get_mut(dst)
-                .and_then(|buffer| buffer.data_mut().get_mut(out..out + fft_size))
+                .and_then(|buffer| buffer.data_mut().get_mut(out..))
             else {
-                // scsynth writes past an undersized destination. Keep only complete spectra.
                 break;
             };
             self.fft.forward(fft_size, frame, spectrum);
+            // scsynth writes the rest of a spectrum past an undersized destination.
+            let len = target.len().min(fft_size);
+            target[..len].copy_from_slice(&spectrum[..len]);
+            if len < fft_size {
+                break;
+            }
         }
     }
 

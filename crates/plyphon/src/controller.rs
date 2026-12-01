@@ -814,7 +814,8 @@ impl Controller {
         if !plyphon_dsp::fft::is_supported_size(fft_size) {
             return Ok(());
         }
-        let workspace = Box::new(Buffer::zeroed(fft_size, 1, 0.0));
+        // One FFT input frame, then one spectrum.
+        let workspace = Box::new(Buffer::zeroed(fft_size * 2, 1, 0.0));
         self.send(Command::PreparePartConv {
             dst,
             src,
