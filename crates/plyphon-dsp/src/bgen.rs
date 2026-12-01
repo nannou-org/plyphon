@@ -138,7 +138,9 @@ fn normalize(data: &mut [f32], wavetable: bool) {
     let maxamp = if wavetable {
         // FIXME: for an odd table scsynth adds the float past its copy to the last `a`.
         let pairs = data.chunks(2);
-        pairs.map(|pair| (pair[0] + pair.get(1).copied().unwrap_or(0.0)).abs()).fold(0.0, peak)
+        pairs
+            .map(|pair| (pair[0] + pair.get(1).copied().unwrap_or(0.0)).abs())
+            .fold(0.0, peak)
     } else {
         data.iter().map(|sample| sample.abs()).fold(0.0, peak)
     };

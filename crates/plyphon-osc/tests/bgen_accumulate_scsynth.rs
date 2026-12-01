@@ -136,3 +136,51 @@ fn copy_uses_frame_offsets_and_copies_to_the_end_for_a_negative_count() {
         reply, OscPacket::Message(message) if message.addr == "/b_setn" && message.args[3..] == expected
     )));
 }
+
+/// `buf`, start 0, the count, then the samples, as `/b_setn` takes and replies.
+fn samples(buf: i32, values: &[f32]) -> Vec<OscType> {
+    let head = [buf, 0, values.len() as i32].map(OscType::Int);
+    head.into_iter()
+        .chain(values.iter().map(|&value| OscType::Float(value)))
+        .collect()
+}
+
+#[test]
+fn odd_wavetables_and_out_of_range_floats_follow_x86_64_scsynth() {
+    use OscType::{Float, Int, String};
+    let (mut controller, mut nrt, mut world) = engine(Options::default());
+    let mut osc = OscDispatcher::new();
+    let text = |text: &str| String(text.into());
+    let sine2 = vec![Int(1), text("sine2"), Int(6), Float(0.25), Float(1.)];
+    let sine1 = vec![Float(3e9), text("sine1"), Float(3e9), Float(1.)];
+    for (addr, args) in [
+        ("/b_alloc", vec![Int(0), Int(4), Int(1)]),
+        ("/b_alloc", vec![Int(1), Int(3), Int(1)]),
+        ("/b_setn", samples(0, &[0.75, -0.125, 3.5, -2.])),
+        ("/b_setn", samples(1, &[0.5, -0.5, 0.25])),
+        ("/b_gen", sine2),
+        ("/b_gen", sine1),
+        ("/b_getn", vec![Int(0), Int(0), Int(4)]),
+        ("/b_getn", vec![Int(1), Int(0), Int(3)]),
+    ] {
+        osc.apply_bytes(&mut controller, &packet(addr, args))
+            .unwrap();
+    }
+    world.fill(&mut [0.; 64], 1);
+    while let Some(reply) = nrt.poll_reply() {
+        osc.reply(&controller, reply);
+    }
+    let replies = osc.take_replies();
+    let has = |addr: &str, args| {
+        replies.contains(&OscPacket::Message(OscMessage {
+            addr: addr.into(),
+            args,
+        }))
+    };
+
+    // OscUGens.cpp at ad64eee on x86-64. An odd wavetable is cleared and filled, its last `b`
+    // landing past scsynth's copy. `(int32)3e9f` is INT_MIN: buffer 0, no flags, and that `/done`.
+    assert!(has("/b_setn", samples(1, &[-1., 1., 2.])));
+    assert!(has("/b_setn", samples(0, &[0.75, 0.875, 3.5, -3.])));
+    assert!(has("/done", vec![text("/b_gen"), Int(i32::MIN)]));
+}
