@@ -615,7 +615,7 @@ impl IEnvGen {
     fn next(&mut self, ctx: &mut ProcessCtx<'_>, audio: bool) {
         let ins = ctx.ins;
         let (index, index_k) = (ins.audio(Self::INDEX), ins.control(Self::INDEX));
-        let num_stages = get(&ins, Self::NUM_SEGMENTS) as i32;
+        let num_stages = cvtt(get(&ins, Self::NUM_SEGMENTS) as f64);
         let total_dur = get(&ins, Self::TOTAL_DUR);
         let envvals = ctx.aux.f32_mut();
         let mut level = self.level;
@@ -659,8 +659,8 @@ impl IEnvGen {
         let stagemul = stage * 4;
         segpos += seglen;
         let beg = envval(envvals, stagemul);
-        let shape = envval(envvals, stagemul + 2) as i32;
-        let curve = envval(envvals, stagemul + 3) as i32;
+        let shape = cvtt(envval(envvals, stagemul + 2) as f64);
+        let curve = cvtt(envval(envvals, stagemul + 3) as f64);
         let end = envval(envvals, stagemul + 4);
         let pos = segpos / seglen;
         let (beg64, end64, pos64) = (beg as f64, end as f64, pos as f64);
@@ -702,7 +702,7 @@ fn envval(envvals: &[f32], i: usize) -> f32 {
 
 impl Unit for IEnvGen {
     fn alloc(&mut self, ctx: &InitCtx<'_>, aux: &mut Aux<'_>) {
-        let num_vals = (get(&ctx.ins, Self::NUM_SEGMENTS) as i32).wrapping_mul(4);
+        let num_vals = cvtt(get(&ctx.ins, Self::NUM_SEGMENTS) as f64).wrapping_mul(4);
         let len = num_vals.wrapping_add(1) as usize;
         aux.alloc(len.wrapping_mul(core::mem::size_of::<f32>()));
     }
