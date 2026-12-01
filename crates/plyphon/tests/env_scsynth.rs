@@ -9,6 +9,8 @@
 //!   which scsynth drops.
 //! - An envelope with `loopNode` 1 and `releaseNode` 3 loops while gated, releases when the gate
 //!   falls, then frees the synth: at audio rate (`EnvGen_next_ak_nova`) and control rate.
+//! - Two x86-64 paths: a linear ramp filled four lanes at a time as nova-simd's SSE build sums
+//!   them, and a stage too long for an `int` counter, which `cvttsd2si` makes `INT_MIN`.
 
 use plyphon::{
     AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, engine,
@@ -126,6 +128,20 @@ fn a_gated_envelope_loops_to_its_loop_node_until_released() {
     let out = render(units, 30, 40);
     let per_block: Vec<u32> = out.chunks(BLOCK).map(|b| b[0]).collect();
     assert_eq!(per_block, LOOP_KR);
+}
+
+#[test]
+fn ramps_and_overlong_stages_match_x86_scsynth() {
+    // Lane 2 is `start + (slope + slope)`; NEON's `start + slope + slope` differs in the last bit.
+    let ramp = [0.0, 1.0, -99.0, -99.0, 0.3, 0.1, 1.0, 0.0];
+    let units = vec![env_gen(Rate::Audio, InputRef::Param(0), 1.0, &ramp)];
+    let lanes = [0x3b83126f, 0x3b851eb9, 0x3b872b02, 0x3b89374c];
+    assert_eq!(render(units, usize::MAX, 2)[BLOCK..BLOCK + 4], lanes);
+
+    // At a time scale of 1e30 the stage is `INT_MIN` samples, so it lasts one sample.
+    let units = vec![env_gen(Rate::Audio, InputRef::Param(0), 1e30, &ramp)];
+    let first = [0x00000000, 0x06a6274c, 0x3e99999a, 0x3e99999a];
+    assert_eq!(render(units, usize::MAX, 1)[..4], first);
 }
 
 const AUDIO_GATE: [u32; 256] = [
