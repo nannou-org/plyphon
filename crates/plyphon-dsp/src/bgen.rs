@@ -38,10 +38,6 @@ const CLEAR: i32 = 4;
 /// `sc_msg_iter::getf` does.
 pub fn fill(generator: BufferGenerator, flags: i32, data: &mut [f32], args: &[f32]) {
     let wavetable = flags & WAVETABLE != 0;
-    if wavetable && !data.len().is_multiple_of(2) {
-        // scsynth reads or writes past an odd-length wavetable.
-        return;
-    }
     if flags & CLEAR != 0 {
         data.fill(0.0);
     }
@@ -83,7 +79,8 @@ fn add_partial(data: &mut [f32], wavetable: bool, partial: f64, amp: f64, mut ph
         let w = partial * 2.0 * PI / (data.len() >> 1) as f64;
         let mut cur = amp * math::sin(phase);
         phase += w;
-        for pair in data.as_chunks_mut::<2>().0 {
+        // An odd table ends with a lone `a`; scsynth writes its `b` one float past its copy.
+        for pair in data.chunks_mut(2) {
             let next = amp * math::sin(phase);
             add_pair(pair, cur, next);
             cur = next;
@@ -111,7 +108,7 @@ fn add_chebyshev(data: &mut [f32], wavetable: bool, partial: f64, amp: f64) {
         let w = 2.0 / (data.len() >> 1) as f64;
         let mut cur = value(phase);
         phase += w;
-        for pair in data.as_chunks_mut::<2>().0 {
+        for pair in data.chunks_mut(2) {
             let next = value(phase);
             add_pair(pair, cur, next);
             cur = next;
@@ -127,9 +124,11 @@ fn add_chebyshev(data: &mut [f32], wavetable: bool, partial: f64, amp: f64) {
 }
 
 /// Add one wavetable `(a, b)` pair between the values `cur` and `next`.
-fn add_pair(pair: &mut [f32; 2], cur: f64, next: f64) {
+fn add_pair(pair: &mut [f32], cur: f64, next: f64) {
     pair[0] = (pair[0] as f64 + (2.0 * cur - next)) as f32;
-    pair[1] = (pair[1] as f64 + (next - cur)) as f32;
+    if let Some(b) = pair.get_mut(1) {
+        *b = (*b as f64 + (next - cur)) as f32;
+    }
 }
 
 /// `normalize_samples`, or `normalize_wsamples` when `wavetable` (whose peak is taken over each
@@ -137,8 +136,9 @@ fn add_pair(pair: &mut [f32; 2], cur: f64, next: f64) {
 fn normalize(data: &mut [f32], wavetable: bool) {
     let peak = |maxamp: f32, absamp: f32| if absamp > maxamp { absamp } else { maxamp };
     let maxamp = if wavetable {
-        let pairs = data.as_chunks::<2>().0.iter();
-        pairs.map(|pair| (pair[0] + pair[1]).abs()).fold(0.0, peak)
+        // FIXME: for an odd table scsynth adds the float past its copy to the last `a`.
+        let pairs = data.chunks(2);
+        pairs.map(|pair| (pair[0] + pair.get(1).copied().unwrap_or(0.0)).abs()).fold(0.0, peak)
     } else {
         data.iter().map(|sample| sample.abs()).fold(0.0, peak)
     };

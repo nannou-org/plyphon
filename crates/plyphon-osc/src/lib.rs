@@ -3133,7 +3133,9 @@ fn add_action(code: i32) -> Result<AddAction, OscError> {
 fn b_gen_int(arg: &OscType) -> i32 {
     match *arg {
         OscType::Int(value) => value,
-        OscType::Float(value) => value as i32,
+        // `(int32)OSCfloat` is cvttss2si on x86-64 scsynth: NaN and out-of-range values give INT_MIN.
+        OscType::Float(value) if (-2147483648.0..2147483648.0).contains(&value) => value as i32,
+        OscType::Float(_) => i32::MIN,
         _ => 0,
     }
 }
