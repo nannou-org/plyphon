@@ -69,7 +69,7 @@ enum Calc {
     NullFirst,
     /// `Graph_Calc` or `Group_Calc`.
     Run,
-    /// `Graph_CalcTrace`: calc once with a `/n_trace` dump, then `Run`.
+    /// `Graph_CalcTrace` or `Group_CalcTrace`: calc once with a `/n_trace` dump, then `Run`.
     Trace,
     /// `Node_NullCalc`: paused.
     Null,
@@ -482,11 +482,16 @@ impl NodeTree {
                     self.free_at(idx, changes);
                 }
             }
-            (_, NodeKind::Group { head, .. }) => {
+            (calc, NodeKind::Group { head, .. }) => {
                 let mut cur = *head;
                 while let Some(child) = cur {
                     cur = self.node_next(child);
                     self.node_calc(child, block, changes);
+                }
+                // `Group_CalcTrace` ends by installing `Group_Calc`, over any end or pause of the
+                // group its children requested.
+                if calc == Calc::Trace {
+                    self.set_calc(idx, Calc::Run);
                 }
             }
             (calc, NodeKind::Synth(_)) => self.graph_calc(idx, calc, block, changes),
@@ -505,6 +510,8 @@ impl NodeTree {
         changes: &mut Vec<NodeChange>,
     ) {
         block.running_synths = self.synth_count;
+        block.prev_group_synths = self.group_synths(self.node_prev(idx));
+        block.next_group_synths = self.group_synths(self.node_next(idx));
         let Slot::Node(Node {
             id,
             kind: NodeKind::Synth(graph),
@@ -666,12 +673,12 @@ impl NodeTree {
         }
     }
 
-    /// Mark synth `id` for a one-block `/n_trace` dump, if it is running (scsynth's `Graph_Trace`).
+    /// Mark node `id` for a one-block `/n_trace`, if it is running (scsynth's `Graph_Trace` and
+    /// `Group_Trace`).
     pub(crate) fn trace(&mut self, id: i32) {
         if let Some(&idx) = self.id_map.get(&id)
             && let Some(node) = self.node_mut(idx)
             && node.calc == Calc::Run
-            && matches!(node.kind, NodeKind::Synth(_))
         {
             node.calc = Calc::Trace;
         }
@@ -931,6 +938,23 @@ impl NodeTree {
     }
 
     /// Direct child count of the group at slot `idx` (head -> next chain).
+    /// The synths in `node`'s subtree if it is a group, else `0`.
+    fn group_synths(&self, node: Option<u32>) -> usize {
+        let Some(group) = node.filter(|&n| self.is_group(n)) else {
+            return 0;
+        };
+        let mut count = 0;
+        let mut cur = self.group_links(group).0;
+        while let Some(child) = cur {
+            count += match self.is_group(child) {
+                true => self.group_synths(Some(child)),
+                false => 1,
+            };
+            cur = self.node_next(child);
+        }
+        count
+    }
+
     fn count_children(&self, idx: u32) -> i32 {
         let mut cur = self.group_links(idx).0;
         let mut n = 0;

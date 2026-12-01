@@ -1142,6 +1142,19 @@ pub struct BuiltUnit {
     /// compile loop numbers the declarations in unit order; on the first block the synth appends
     /// each one's storage to its block. `None` for every other unit.
     pub local_buf: Option<LocalBufShapeFn>,
+    /// The most node ops this unit pushes to [`ProcessCtx::node_ops`] per calc sample, besides the
+    /// done action it returns. Sizes the World's node-op buffer, as scsynth applies every one.
+    pub node_ops_per_sample: usize,
+}
+
+impl BuiltUnit {
+    /// Declare that the unit pushes up to `per_sample` node ops per calc sample.
+    pub fn with_node_ops(self, per_sample: usize) -> Self {
+        BuiltUnit {
+            node_ops_per_sample: per_sample,
+            ..self
+        }
+    }
 }
 
 /// Reads a `LocalBuf`'s `(channels, frames)` from its inputs as its constructor runs (scsynth's
@@ -1163,6 +1176,7 @@ pub fn unit_spec<T: Unit>(state: T) -> BuiltUnit {
         aux_bytes: 0,
         aux_align: 1,
         local_buf: None,
+        node_ops_per_sample: 0,
     }
 }
 

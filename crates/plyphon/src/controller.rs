@@ -147,6 +147,8 @@ pub struct Controller {
     max_synthdefs: usize,
     max_wire_bufs: usize,
     max_unit_outputs: usize,
+    /// Capacity of the World's node-op buffer, grown by a def that can emit more in one block.
+    node_op_capacity: usize,
     tx: Producer<TimedCommand>,
     /// The time tag applied to commands while a scheduling window is open (see
     /// [`Controller::begin_scheduled`]); [`CommandTime::Immediate`] otherwise.
@@ -176,6 +178,7 @@ impl Controller {
             max_synthdefs: options.max_synthdefs,
             max_wire_bufs: options.max_wire_bufs,
             max_unit_outputs: options.max_unit_outputs,
+            node_op_capacity: options.max_nodes.max(1),
             tx,
             schedule: CommandTime::Immediate,
             // Client node ids start above the root group (id 0).
@@ -464,11 +467,16 @@ impl Controller {
             }
         };
         let def = Arc::new(graphdef);
+        let max_node_ops = def.max_node_ops();
+        let node_ops =
+            (max_node_ops > self.node_op_capacity).then(|| Vec::with_capacity(max_node_ops));
         self.send_now(Command::DefineGraphDef {
             def_id,
             def: Arc::clone(&def),
+            node_ops,
         })
         .map_err(|_| SynthNewError::QueueFull)?;
+        self.node_op_capacity = self.node_op_capacity.max(max_node_ops);
         let pool_slots = def.num_pool_slots();
         self.pool_slots[def_id as usize] = pool_slots;
         self.compiled.insert(def_name.to_string(), def);

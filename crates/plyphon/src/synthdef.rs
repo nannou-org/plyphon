@@ -562,6 +562,19 @@ impl SynthDef {
         let mut num_pool_slots = 0u32;
         // `LocalBuf`s get their declaration index again, in the same calc order as the count above.
         let mut local_buf_index = 0u32;
+        // Each constructor and calc returns at most one done action, besides the ops a unit pushes
+        // per calc sample; a reblocked or resampled def calcs `ticks` times per World block.
+        let ticks = (audio.block_size / block_size).max(1) * resample;
+        let max_node_ops = calc_built
+            .iter()
+            .zip(&calc_rates)
+            .map(|(b, &rate)| {
+                let len = if rate == Rate::Audio { block_size } else { 1 };
+                let calc =
+                    (rate != Rate::Scalar) as usize * ticks * (1 + b.node_ops_per_sample * len);
+                1 + b.node_ops_per_sample + calc
+            })
+            .sum();
         let units: Vec<UnitVtbl> = calc_built
             .into_iter()
             .zip(calc_inputs)
@@ -640,6 +653,7 @@ impl SynthDef {
             num_params,
             graph_audio,
             graph_control,
+            max_node_ops,
         ))
     }
 }

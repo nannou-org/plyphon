@@ -178,6 +178,11 @@ pub(crate) struct Block<'a> {
     /// Live synth count when the current synth's block starts (scsynth's `mNumGraphs`), surfaced to
     /// `NumRunningSynths`.
     pub running_synths: usize,
+    /// Synths under the current synth's previous sibling if it is a group, else `0`: what done
+    /// actions 5 and 11 delete at once (`Group_DeleteAll`, `Group_DeepFreeGraphs`).
+    pub prev_group_synths: usize,
+    /// As `prev_group_synths`, for the next sibling and done actions 6 and 12.
+    pub next_group_synths: usize,
 }
 
 /// A live synth instance.
@@ -301,6 +306,7 @@ impl Graph {
         let first_block = !self.initialized;
         self.initialized = true;
         let mut ctor_ops = block.node_ops.len();
+        let mut seen = ctor_ops;
 
         for tick in 0..num_ticks {
             // The first block's first tick constructs every unit before the block's calc (below).
@@ -612,6 +618,22 @@ impl Graph {
                         kind: NodeOpKind::Done(action),
                     });
                 }
+                // `Group_DeleteAll`/`Group_DeepFreeGraphs` of a neighbouring group delete its synths
+                // at once, so a later unit's `NumRunningSynths` reads the lower `mNumGraphs`.
+                for op in &block.node_ops[seen..] {
+                    block.running_synths -= match op.kind {
+                        NodeOpKind::Done(
+                            DoneAction::FreeSelfAndFreeAllPrev
+                            | DoneAction::FreeSelfAndDeepFreePrev,
+                        ) => core::mem::take(&mut block.prev_group_synths),
+                        NodeOpKind::Done(
+                            DoneAction::FreeSelfAndFreeAllNext
+                            | DoneAction::FreeSelfAndDeepFreeNext,
+                        ) => core::mem::take(&mut block.next_group_synths),
+                        _ => 0,
+                    };
+                }
+                seen = block.node_ops.len();
                 if construct {
                     ctor_ops = block.node_ops.len();
                 }

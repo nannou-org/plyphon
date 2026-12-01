@@ -251,6 +251,8 @@ pub struct GraphDef {
     /// The graph's control-rate timing (block size 1; its sample rate is the graph's audio rate over
     /// the graph block size - smaller for a reblocked def, the finer control granularity).
     control: RateInfo,
+    /// The most node ops one synth of this def emits in one World block.
+    max_node_ops: usize,
 }
 
 impl GraphDef {
@@ -275,6 +277,7 @@ impl GraphDef {
         num_params: usize,
         audio: RateInfo,
         control: RateInfo,
+        max_node_ops: usize,
     ) -> Self {
         GraphDef {
             units,
@@ -293,6 +296,7 @@ impl GraphDef {
             num_params,
             audio,
             control,
+            max_node_ops,
         }
     }
 
@@ -362,6 +366,12 @@ impl GraphDef {
     /// allocation table each instance of this def needs.
     pub fn num_pool_slots(&self) -> usize {
         self.num_pool_slots
+    }
+
+    /// The most node ops (done actions, `Free`/`Pause`) one synth of this def emits in one World
+    /// block, constructors included.
+    pub fn max_node_ops(&self) -> usize {
+        self.max_node_ops
     }
 
     /// Number of control parameters.

@@ -10,12 +10,14 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::graph::AuxSlots;
 use crate::tree::AddAction;
 use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::stream::{StreamPlayback, StreamRecording};
 use plyphon_unit::graphdef::GraphDef;
+use plyphon_unit::unit::NodeOp;
 
 /// A command from the `Controller` to the
 /// [`World`](crate::world::World).
@@ -27,6 +29,9 @@ pub enum Command {
         def_id: u32,
         /// The compiled def (built off the audio thread), shared via `Arc`.
         def: Arc<GraphDef>,
+        /// A larger node-op buffer for the World to swap in, when this def can emit more node ops
+        /// in one block ([`GraphDef::max_node_ops`]) than the current one holds.
+        node_ops: Option<Vec<NodeOp>>,
     },
     /// Free the resident def at `def_id`, emptying its def-table slot (scsynth's `/d_free`). The
     /// slot's `Arc<GraphDef>` is dropped here, but the Controller retains its own `Arc`, so this is a
@@ -369,6 +374,8 @@ pub enum Trash {
     Recording(Box<StreamRecording>),
     /// An ended synth's unit-pool allocation table, its regions already returned to the pool.
     AuxSlots(AuxSlots),
+    /// The World's node-op buffer, replaced by a larger one.
+    NodeOps(Vec<NodeOp>),
 }
 
 /// A node's tree position, carried by every node-lifecycle notification so a client can mirror the

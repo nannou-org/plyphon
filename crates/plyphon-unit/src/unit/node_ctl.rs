@@ -259,7 +259,8 @@ impl UnitDef for FreeCtor {
         Ok(unit_spec(Free {
             prev: 0.0,
             has_output: (ctx.num_outputs > 0) as u32,
-        }))
+        })
+        .with_node_ops(1))
     }
 }
 
@@ -313,6 +314,7 @@ impl UnitDef for PauseCtor {
         Ok(unit_spec(Pause {
             state: 1,
             has_output: (ctx.num_outputs > 0) as u32,
-        }))
+        })
+        .with_node_ops(1))
     }
 }

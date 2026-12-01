@@ -369,6 +369,8 @@ impl World {
             trace: &mut self.trace_scratch,
             trace_cap: self.trace_cap,
             running_synths,
+            prev_group_synths: 0,
+            next_group_synths: 0,
         };
         let mut changes = core::mem::take(&mut self.freed_nodes);
         changes.clear();
@@ -542,7 +544,16 @@ impl World {
 
     fn apply(&mut self, cmd: Command) {
         match cmd {
-            Command::DefineGraphDef { def_id, def } => {
+            Command::DefineGraphDef {
+                def_id,
+                def,
+                node_ops,
+            } => {
+                if let Some(buf) = node_ops {
+                    let old = core::mem::replace(&mut self.node_op_buf, buf);
+                    self.node_op_cap = self.node_op_buf.capacity();
+                    self.trash(Trash::NodeOps(old));
+                }
                 if let Some(slot) = self.def_table.get_mut(def_id as usize) {
                     *slot = Some(def);
                 }
@@ -1088,6 +1099,10 @@ impl World {
             Command::WriteBuffer { recording, .. } => self.trash(Trash::Recording(recording)),
             Command::WriteBufferRegion { src, .. } => self.trash(Trash::Buffer(src)),
             Command::AddSynth { aux, .. } => self.retire_aux(aux),
+            Command::DefineGraphDef {
+                node_ops: Some(buf),
+                ..
+            } => self.trash(Trash::NodeOps(buf)),
             _ => {}
         }
     }
