@@ -317,8 +317,8 @@ pub enum Command {
         /// Include control values.
         flag: bool,
     },
-    /// `/g_dumpTree`: like [`QueryTree`](Self::QueryTree) but opened with a [`Reply::DumpTreeHeader`]
-    /// so the dispatcher routes it to a text sink instead of an OSC reply.
+    /// `/g_dumpTree`: the group's next calc prints its subtree (scsynth's `Group_DumpTree`), streamed
+    /// as [`Reply::DumpHeader`]…[`Reply::DumpFooter`] to the dispatcher's text sink.
     DumpTree {
         /// Root of the subtree to dump.
         group: i32,
@@ -557,10 +557,34 @@ pub enum Reply {
         /// Whether control values are included.
         flag: i32,
     },
-    /// Opens a `/g_dumpTree` body stream (routed to the dispatcher's text sink).
-    DumpTreeHeader {
-        /// Whether control values are included.
-        flag: i32,
+    /// Opens a `/g_dumpTree` text (`NODE TREE Group <group>`), printed by a dump function whose
+    /// indent is zero (scsynth's `Group_DumpNodeTree` or `Group_DumpNodeTreeAndControls`).
+    DumpHeader {
+        /// The dumping group's client id.
+        group: i32,
+    },
+    /// One dumped node, printed `depth` indents deep.
+    DumpRow {
+        /// The node's client id.
+        node: i32,
+        /// Indents before the row.
+        depth: u32,
+        /// A synth's def-table slot, or `-1` for a group.
+        def: i32,
+        /// `-1` without controls, else how many [`DumpControl`](Self::DumpControl)s follow.
+        controls: i32,
+    },
+    /// The next control of the preceding [`DumpRow`](Self::DumpRow), in index order.
+    DumpControl {
+        /// Its value.
+        value: f32,
+        /// The bus it reads instead, if mapped, and whether that is an audio bus.
+        map: Option<(u32, bool)>,
+    },
+    /// Closes the text opened by the matching [`DumpHeader`](Self::DumpHeader).
+    DumpFooter {
+        /// The dumping group's client id.
+        group: i32,
     },
     /// One node in a tree body stream (pre-order). `num_children` is `-1` for a synth.
     QueryTreeNode {

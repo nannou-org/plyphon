@@ -368,6 +368,7 @@ impl World {
             node_op_cap: self.node_op_cap,
             trace: &mut self.trace_scratch,
             trace_cap: self.trace_cap,
+            tree_dump: &mut self.tree_scratch,
             running_synths,
             prev_group_synths: 0,
             next_group_synths: 0,
@@ -381,6 +382,11 @@ impl World {
         self.drain_triggers();
         self.drain_node_msgs();
         self.drain_trace();
+        let mut scratch = core::mem::take(&mut self.tree_scratch);
+        for reply in scratch.drain(..) {
+            self.reply(reply);
+        }
+        self.tree_scratch = scratch;
         // After the tree walk, so a buffer just written this block (RecordBuf/BufWr) is snapshotted
         // with its latest samples.
         self.drive_writes();
@@ -883,26 +889,20 @@ impl World {
                     self.reply(Reply::RangeValue { value });
                 }
             }
-            Command::QueryTree { group, flag } => self.query_tree(group, flag, false),
-            Command::DumpTree { group, flag } => self.query_tree(group, flag, true),
+            Command::QueryTree { group, flag } => self.query_tree(group, flag),
+            Command::DumpTree { group, flag } => self.tree.dump_tree(group, flag),
             // A one-block dump on the next walk, of a running synth only (a group is a no-op).
             Command::TraceNode { node } => self.tree.trace(node),
         }
     }
 
-    /// Stream the subtree under `group` over the reply ring (`/g_queryTree`/`/g_dumpTree`). Fills the
-    /// pre-allocated `tree_scratch` (so the walk borrows the tree + pool while the reply ring is
-    /// untouched), then drains it in order. A `dump` opens the stream with [`Reply::DumpTreeHeader`]
-    /// so the dispatcher routes it to a text sink.
-    fn query_tree(&mut self, group: i32, flag: bool, dump: bool) {
+    /// Stream a `/g_queryTree` snapshot before any later queued command is applied.
+    fn query_tree(&mut self, group: i32, flag: bool) {
         let mut scratch = core::mem::take(&mut self.tree_scratch);
         scratch.clear();
-        let header = if dump {
-            Reply::DumpTreeHeader { flag: flag as i32 }
-        } else {
-            Reply::QueryTreeHeader { flag: flag as i32 }
-        };
-        scratch.push(header);
+        scratch.push(Reply::QueryTreeHeader {
+            flag: i32::from(flag),
+        });
         {
             let World { tree, pool, .. } = self;
             tree.query_tree(group, flag, pool, &mut scratch);
@@ -914,7 +914,7 @@ impl World {
         } else if let Some(last) = scratch.last_mut() {
             *last = Reply::QueryTreeEnd;
         }
-        for &r in &scratch {
+        for r in scratch.drain(..) {
             self.reply(r);
         }
         self.tree_scratch = scratch;
@@ -939,7 +939,7 @@ impl World {
             self.emit(Event::SynthFailed { id });
             return;
         }
-        let graph = match self.build_graph(&def, aux) {
+        let graph = match self.build_graph(&def, def_id, aux) {
             Ok(graph) => graph,
             Err(aux) => {
                 self.retire_aux(aux);
@@ -997,7 +997,12 @@ impl World {
     /// and re-seed each unit's randomness for this instance. Units that size their memory from
     /// inputs allocate it later, on the first block, into `aux`. Returns `aux` back if the pool is
     /// exhausted.
-    fn build_graph(&mut self, def: &Arc<GraphDef>, aux: AuxSlots) -> Result<Graph, AuxSlots> {
+    fn build_graph(
+        &mut self,
+        def: &Arc<GraphDef>,
+        def_id: u32,
+        aux: AuxSlots,
+    ) -> Result<Graph, AuxSlots> {
         let layout = def.layout();
         let Some(region) = self.pool.alloc(layout.total) else {
             return Err(aux);
@@ -1068,6 +1073,7 @@ impl World {
             region,
             aux,
             Arc::clone(def),
+            def_id,
             self.current_sample_offset,
             self.current_subsample_offset,
         ))

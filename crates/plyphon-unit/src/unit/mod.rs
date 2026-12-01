@@ -448,6 +448,16 @@ impl<'a> NodeOpSink<'a> {
         NodeOpSink { buf, capacity }
     }
 
+    /// Record one call to scsynth's `DoneAction`, in order with the other node operations.
+    pub fn done(&mut self, node: i32, action: DoneAction) {
+        if action != DoneAction::Nothing {
+            self.push(NodeOp {
+                node,
+                kind: NodeOpKind::Done(action),
+            });
+        }
+    }
+
     /// Record `op`, unless the block's capacity is already reached (then drop it).
     pub fn push(&mut self, op: NodeOp) {
         if self.buf.len() < self.capacity {

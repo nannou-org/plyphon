@@ -286,6 +286,14 @@ impl Controller {
         self.reap_retired_defs();
     }
 
+    /// The name of the def compiled into def-table slot `def_id`, if it is still there.
+    pub fn def_name(&self, def_id: u32) -> Option<&str> {
+        let mut names = self.def_ids.iter();
+        names
+            .find(|&(_, &id)| id == def_id)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Look up a registered synth definition (e.g. to resolve a parameter index by name).
     pub fn synthdef(&self, name: &str) -> Option<&SynthDef> {
         self.defs.get(name)

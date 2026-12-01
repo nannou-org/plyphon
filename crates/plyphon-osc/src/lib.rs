@@ -486,7 +486,6 @@ enum PendingQuery {
     /// stream, resolving def/control names control-side, then emit `/g_queryTree.reply` or feed the
     /// text sink.
     Tree {
-        dump: bool,
         flag: bool,
         last_node: i32,
         last_def: Option<String>,
@@ -620,6 +619,11 @@ pub struct OscDispatcher {
     /// a `TraceHeader` and its `TraceEnd`); outside the FIFO getter queue since trace records are
     /// node-tagged and self-delimited.
     trace_accum: Option<TraceAccum>,
+    /// `/g_dumpTree` text not yet handed to the dump sink, how many of its trees are open, and the
+    /// def name and next control index of the row whose controls are arriving.
+    dump_text: String,
+    dump_open: u32,
+    dump_controls: Option<(String, usize, i32)>,
 }
 
 /// A `/n_trace` dump being reassembled: the traced node and the flat `[index, nin, nout, values…]`
@@ -658,6 +662,9 @@ impl OscDispatcher {
             dump_sink: None,
             trace_sink: None,
             trace_accum: None,
+            dump_text: String::new(),
+            dump_open: 0,
+            dump_controls: None,
         }
     }
 
@@ -686,6 +693,9 @@ impl OscDispatcher {
         if self.handle_trace_reply(controller, &reply) {
             return;
         }
+        if self.dump_record(controller, &reply) {
+            return;
+        }
         let Some((target, mut pending)) = self.pending_queries.pop_front() else {
             return; // a stray reply with nothing outstanding (e.g. after a reset); ignore.
         };
@@ -695,6 +705,75 @@ impl OscDispatcher {
         if !self.apply_reply(controller, &mut pending, reply) {
             self.pending_queries.push_front((target, pending));
         }
+    }
+
+    /// Print a `/g_dumpTree` record as scsynth's dump functions do (SC_Group.cpp:92-186), handing
+    /// the text to the dump sink once every tree it opened is closed. Returns `false` for any other
+    /// reply.
+    fn dump_record(&mut self, controller: &Controller, reply: &Reply) -> bool {
+        let text = &mut self.dump_text;
+        match *reply {
+            Reply::DumpHeader { group } => {
+                self.dump_open += 1;
+                text.push_str(&alloc::format!("NODE TREE Group {group}\n"));
+            }
+            Reply::DumpRow {
+                node,
+                depth,
+                def,
+                controls,
+            } => {
+                let name = match def {
+                    -1 => Some("group"),
+                    def => (self.node_defs.get(&node).map(String::as_str))
+                        .or_else(|| controller.def_name(def as u32)),
+                };
+                let name = String::from(name.unwrap_or("?"));
+                let indent = "   ".repeat(depth as usize);
+                text.push_str(&alloc::format!("{indent}{node} {name}"));
+                self.dump_controls = None;
+                match controls {
+                    1.. => {
+                        text.push_str(&alloc::format!("\n {indent}"));
+                        self.dump_controls = Some((name, 0, controls));
+                    }
+                    _ => text.push('\n'),
+                }
+            }
+            Reply::DumpControl { value, map } => {
+                let Some((def, index, left)) = &mut self.dump_controls else {
+                    return true;
+                };
+                let label = controller.synthdef(def).and_then(|d| d.params.get(*index));
+                match label {
+                    Some(param) => text.push_str(&alloc::format!(" {}: ", param.name)),
+                    None => text.push(' '),
+                }
+                match map {
+                    Some((bus, true)) => text.push_str(&alloc::format!("a{bus}")),
+                    Some((bus, false)) => text.push_str(&alloc::format!("c{bus}")),
+                    None => text.push_str(&format_g14(f64::from(value))),
+                }
+                *index += 1;
+                *left -= 1;
+                if *left == 0 {
+                    text.push('\n');
+                    self.dump_controls = None;
+                }
+            }
+            Reply::DumpFooter { group } => {
+                text.push_str(&alloc::format!("END NODE TREE Group {group}\n"));
+                self.dump_open = self.dump_open.saturating_sub(1);
+                if self.dump_open == 0 {
+                    let text = core::mem::take(&mut self.dump_text);
+                    if let Some(sink) = self.dump_sink.as_mut() {
+                        sink(&text);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Reassemble a `/n_trace` dump record. Returns `true` if `reply` was a `Trace*` variant (consumed
@@ -1869,16 +1948,19 @@ impl OscDispatcher {
         )?;
         let flag = matches!(args.get(1), Some(OscType::Int(f)) if *f != 0);
         if dump {
-            controller
-                .dump_tree(group, flag)
-                .map_err(|_| OscError::QueueFull)?;
-        } else {
-            controller
-                .query_tree(group, flag)
-                .map_err(|_| OscError::QueueFull)?;
+            // scsynth's `meth_g_dumpTree` reads `(group, flag)` pairs until the message ends.
+            for pair in args.chunks(2) {
+                let flag = matches!(pair.get(1), Some(OscType::Int(f)) if *f != 0);
+                controller
+                    .dump_tree(int_arg(&pair[0])?, flag)
+                    .map_err(|_| OscError::QueueFull)?;
+            }
+            return Ok(());
         }
+        controller
+            .query_tree(group, flag)
+            .map_err(|_| OscError::QueueFull)?;
         self.push_query(PendingQuery::Tree {
-            dump,
             flag,
             last_node: -1,
             last_def: None,
@@ -2050,13 +2132,12 @@ impl OscDispatcher {
                 _ => false,
             },
             PendingQuery::Tree {
-                dump,
                 flag,
                 last_node,
                 last_def,
                 args,
             } => match reply {
-                Reply::QueryTreeHeader { flag: f } | Reply::DumpTreeHeader { flag: f } => {
+                Reply::QueryTreeHeader { flag: f } => {
                     args.clear();
                     args.push(OscType::Int(f));
                     false
@@ -2092,14 +2173,7 @@ impl OscDispatcher {
                     false
                 }
                 Reply::QueryTreeEnd => {
-                    if *dump {
-                        let text = format_tree(args);
-                        if let Some(sink) = self.dump_sink.as_mut() {
-                            sink(&text);
-                        }
-                    } else {
-                        self.reply_msg("/g_queryTree.reply", core::mem::take(args));
-                    }
+                    self.reply_msg("/g_queryTree.reply", core::mem::take(args));
                     true
                 }
                 _ => false,
@@ -3114,6 +3188,31 @@ fn add_action(code: i32) -> Result<AddAction, OscError> {
     }
 }
 
+/// C's `%.14g`, scsynth's format for a dumped control value.
+fn format_g14(value: f64) -> String {
+    if value == 0.0 || !value.is_finite() {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        let body = match () {
+            _ if value.is_nan() => "nan",
+            _ if value.is_infinite() => "inf",
+            _ => "0",
+        };
+        return alloc::format!("{sign}{body}");
+    }
+    let trim = |s: &str| match s.contains('.') {
+        true => String::from(s.trim_end_matches('0').trim_end_matches('.')),
+        false => String::from(s),
+    };
+    let scientific = alloc::format!("{value:.13e}");
+    let (mantissa, exp) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if (-4..14).contains(&exp) {
+        return trim(&alloc::format!("{value:.*}", (13 - exp) as usize));
+    }
+    let sign = if exp < 0 { '-' } else { '+' };
+    alloc::format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
+}
+
 /// Group a flat float list into `(freq, amp)` pairs for `/b_gen sine2` (a trailing odd value drops).
 fn to_pairs(floats: &[f32]) -> Vec<(f32, f32)> {
     floats.chunks_exact(2).map(|c| (c[0], c[1])).collect()
@@ -3122,77 +3221,6 @@ fn to_pairs(floats: &[f32]) -> Vec<(f32, f32)> {
 /// Group a flat float list into `(freq, amp, phase)` triples for `/b_gen sine3`.
 fn to_triples(floats: &[f32]) -> Vec<(f32, f32, f32)> {
     floats.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
-}
-
-/// Format a reassembled `/g_queryTree.reply` arg list into an indented text tree for `/g_dumpTree`.
-/// The args are `[flag, then per node: id, numChildren, (defName, [numControls, (control, value)…])
-/// for a synth]`; the pre-order child counts reconstruct the nesting depth.
-fn format_tree(args: &[OscType]) -> String {
-    let int_at = |i: usize| match args.get(i) {
-        Some(OscType::Int(v)) => *v,
-        _ => 0,
-    };
-    let flag = int_at(0) != 0;
-    let mut out = String::new();
-    let mut stack: Vec<i32> = Vec::new(); // remaining children to read at each open group level
-    let mut i = 1;
-    while i + 1 < args.len() {
-        let id = int_at(i);
-        let num_children = int_at(i + 1);
-        i += 2;
-        for _ in 0..stack.len() {
-            out.push_str("   ");
-        }
-        if num_children < 0 {
-            // A synth: its def name, and (when `flag`) its controls.
-            let name = match args.get(i) {
-                Some(OscType::String(s)) => s.clone(),
-                _ => String::from("?"),
-            };
-            i += 1;
-            out.push_str(&alloc::format!("{id} synth {name}"));
-            if flag {
-                let n = int_at(i);
-                i += 1;
-                for _ in 0..n.max(0) {
-                    let label = match args.get(i) {
-                        Some(OscType::String(s)) => s.clone(),
-                        Some(OscType::Int(v)) => alloc::format!("{v}"),
-                        _ => String::new(),
-                    };
-                    let value = match args.get(i + 1) {
-                        Some(OscType::Float(f)) => *f,
-                        _ => 0.0,
-                    };
-                    out.push_str(&alloc::format!(" {label}: {value}"));
-                    i += 2;
-                }
-            }
-            out.push('\n');
-            complete_node(&mut stack);
-        } else {
-            out.push_str(&alloc::format!("{id} group ({num_children} children)\n"));
-            if num_children > 0 {
-                stack.push(num_children); // descend; its children follow in pre-order
-            } else {
-                complete_node(&mut stack);
-            }
-        }
-    }
-    out
-}
-
-/// Account a completed leaf/empty node against its ancestors: decrement the open group's remaining
-/// child count, and unwind every level that reaches zero (a completed group is itself one child).
-fn complete_node(stack: &mut Vec<i32>) {
-    while let Some(top) = stack.last_mut() {
-        *top -= 1;
-        if *top == 0 {
-            stack.pop();
-        } else {
-            break;
-        }
-    }
 }
 
 #[cfg(test)]

@@ -180,7 +180,6 @@ impl Unit for EnvGen {
         }
         self.prev_gate = gate;
 
-        let mut action = DoneAction::Nothing;
         for o in ctx.outs.audio(0).iter_mut() {
             match self.phase {
                 phase::ATTACK | phase::RELEASE => {
@@ -214,7 +213,7 @@ impl Unit for EnvGen {
                             self.phase = phase::DONE;
                             if self.fired == 0 {
                                 self.fired = 1;
-                                action = action.max(done_action);
+                                ctx.node_ops.done(ctx.node_id, done_action);
                             }
                         }
                     }
@@ -230,7 +229,7 @@ impl Unit for EnvGen {
         if self.phase == phase::DONE {
             ctx.done.mark_done();
         }
-        action
+        DoneAction::Nothing
     }
 }
 
@@ -252,7 +251,8 @@ impl UnitDef for EnvGenCtor {
             phase: phase::ATTACK,
             started: 0,
             fired: 0,
-        }))
+        })
+        .with_node_ops(1))
     }
 }
 

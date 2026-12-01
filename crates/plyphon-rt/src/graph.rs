@@ -34,7 +34,7 @@ use plyphon_dsp::ops;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_dsp::rng::Rng;
 use plyphon_dsp::wavetable::Wavetables;
-use plyphon_unit::graphdef::{BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta};
+use plyphon_unit::graphdef::{BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, Span};
 use plyphon_unit::unit::{
     self, Aux, AuxAlloc, DemandAccess, DemandWorld, DoneAction, DoneState, InitCtx, Inputs,
     LocalBufs, LocalBus, NodeMsg, NodeMsgSink, NodeOp, NodeOpKind, NodeOpSink, Outputs, ProcessCtx,
@@ -175,6 +175,8 @@ pub(crate) struct Block<'a> {
     pub trace: &'a mut Vec<Reply>,
     /// Cap on trace records per block; pushes past it are dropped so the audio thread never reallocates.
     pub trace_cap: usize,
+    /// Pre-allocated records from the groups dumping their traversal this block.
+    pub tree_dump: &'a mut Vec<Reply>,
     /// Live synth count when the current synth's block starts (scsynth's `mNumGraphs`), surfaced to
     /// `NumRunningSynths`.
     pub running_synths: usize,
@@ -197,6 +199,8 @@ pub struct Graph {
     aux: AuxSlots,
     /// The shared, immutable compiled def.
     def: Arc<GraphDef>,
+    /// The def-table slot the synth was created from (its def name in a tree dump).
+    def_id: u32,
     /// Whether the constructor pass has run: every unit's
     /// [`Unit::init`](plyphon_unit::unit::Unit::init), in SynthDef order on the first control
     /// block, before any unit's first calc (scsynth's `Graph_FirstCalc`).
@@ -222,6 +226,7 @@ impl Graph {
         block: Region,
         aux: AuxSlots,
         def: Arc<GraphDef>,
+        def_id: u32,
         sample_offset: usize,
         subsample_offset: f32,
     ) -> Self {
@@ -230,6 +235,7 @@ impl Graph {
             local_samples: 0,
             aux,
             def,
+            def_id,
             initialized: false,
             sample_offset,
             subsample_offset,
@@ -612,12 +618,7 @@ impl Graph {
                         (v.process)(state, &mut ctx)
                     }
                 };
-                if action != DoneAction::Nothing {
-                    NodeOpSink::new(&mut *block.node_ops, block.node_op_cap).push(NodeOp {
-                        node: node_id,
-                        kind: NodeOpKind::Done(action),
-                    });
-                }
+                NodeOpSink::new(&mut *block.node_ops, block.node_op_cap).done(node_id, action);
                 // `Group_DeleteAll`/`Group_DeepFreeGraphs` of a neighbouring group delete its synths
                 // at once, so a later unit's `NumRunningSynths` reads the lower `mNumGraphs`.
                 for op in &block.node_ops[seen..] {
@@ -711,6 +712,23 @@ impl Graph {
         let &wire = self.def.param_wires().get(param)?;
         let bytes = &pool.slice(&self.block)[self.def.layout().control.range()];
         cast_slice::<u8, f32>(bytes).get(wire as usize).copied()
+    }
+
+    /// The def-table slot the synth was created from.
+    pub(crate) fn def_id(&self) -> u32 {
+        self.def_id
+    }
+
+    /// The bus control `param` is mapped to, if any, and whether it is an audio bus (`/n_mapa`).
+    pub(crate) fn control_map(&self, pool: &Pool, param: usize) -> Option<(u32, bool)> {
+        let block = pool.slice(&self.block);
+        let layout = self.def.layout();
+        let bus = |span: Span| {
+            let maps = cast_slice::<u8, u32>(&block[span.range()]);
+            maps.get(param).copied().filter(|&bus| bus != u32::MAX)
+        };
+        let audio = bus(layout.amaps).map(|bus| (bus, true));
+        audio.or_else(|| bus(layout.pmaps).map(|bus| (bus, false)))
     }
 
     /// Number of control parameters this synth exposes (scsynth's "controls").

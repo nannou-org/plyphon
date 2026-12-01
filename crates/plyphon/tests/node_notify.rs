@@ -1,8 +1,7 @@
 //! Node-lifecycle notifications carry the full tree position scsynth sends: `/n_go`/`/n_end`/`/n_off`
 //! /`/n_on` report node, parent, prev, next, isGroup (plus head/tail for a group), captured at the
-//! moment of the event. A deep free reports its descendants before the group, each with the position
-//! it held while still linked - a removed predecessor reads back as `-1`, exactly as scsynth's
-//! `Node_StateMsg` (before `Node_Remove`) does.
+//! moment of the event. When a group is freed, scsynth detaches its descendants before their
+//! notifications. The group then reports its own position with an empty child list.
 
 use plyphon::{
     AddAction, Event, InputRef, NodeNotify, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec,
@@ -92,8 +91,7 @@ fn lifecycle_notifications_carry_full_position() {
     let bb = started(&go, b);
     assert_eq!((bb.parent, bb.prev, bb.next, bb.is_group), (g, a, -1, 0));
 
-    // Deep-free the group: descendants are reported before the group (post-order), each with the
-    // position it held when removed, then the now-empty group.
+    // Free the group: detached descendants are reported first, then the now-empty group.
     controller.free(g).unwrap();
     render(&mut world, 1024);
     let ends: Vec<NodeNotify> = drain(&mut nrt)
@@ -111,11 +109,9 @@ fn lifecycle_notifications_carry_full_position() {
     );
 
     let end_a = ends[0];
-    // A freed first: predecessor none, successor B still present, parent G still present.
-    assert_eq!((end_a.parent, end_a.prev, end_a.next), (g, -1, b));
+    assert_eq!((end_a.parent, end_a.prev, end_a.next), (-1, -1, -1));
     let end_b = ends[1];
-    // B freed next: A already gone reads back as -1, parent G still present.
-    assert_eq!((end_b.parent, end_b.prev, end_b.next), (g, -1, -1));
+    assert_eq!((end_b.parent, end_b.prev, end_b.next), (-1, -1, -1));
     let end_g = ends[2];
     // The group last: its real position under root, now empty (head/tail -1).
     assert_eq!(
