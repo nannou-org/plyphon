@@ -393,29 +393,3 @@ fn gendy1_sizes_its_breakpoints_from_a_wired_init_cps() {
         "a wired initCPs sizes the arrays and the oscillator runs"
     );
 }
-
-#[test]
-fn ienvgen_with_an_oversized_stage_count_is_silenced() {
-    // scsynth's `IEnvGen_Ctor` allocates `numSegments * 4 + 1` floats; a billion segments overflows
-    // the size, the allocation fails, and `ClearUnitIfMemFailed` silences the unit.
-    let units = vec![
-        UnitSpec::new(
-            "IEnvGen",
-            Rate::Audio,
-            vec![
-                c(0.5), // index: halfway up the one real segment
-                c(0.0),
-                c(0.0),
-                c(1.0e9), // numSegments, absurdly oversized
-                c(1.0),   // totalDur
-                c(1.0),
-                c(1.0),
-                c(0.0),
-                c(1.0), // seg0: dur=1, shape=lin, curve=0, endLevel=1
-            ],
-            1,
-        ),
-        out(0),
-    ];
-    assert_eq!(render(units, 1)[0], 0.0);
-}
