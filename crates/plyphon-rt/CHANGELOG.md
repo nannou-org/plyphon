@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/nannou-org/plyphon/compare/plyphon-rt-v0.2.0...plyphon-rt-v0.3.0) - 2026-12-03
+
+### Other
+
+- Fill an undersized PreparePartConv buffer's in-range part
+- Port PreparePartConv from scsynth
+- Run buffer generators against live samples
+- Match scsynth node notifications and tree dumps
+- Run done actions on group neighbours at once, trace groups and drop the node-op cap, as scsynth does
+- Run done actions through scsynth's node calc functions
+- Apply a constructor's done action as scsynth does
+- Flush LagControl's one-pole with zapgremlins, as scsynth does
+
 ## [0.2.0](https://github.com/nannou-org/plyphon/compare/plyphon-rt-v0.1.1...plyphon-rt-v0.2.0) - 2026-09-26
 
 ### Added

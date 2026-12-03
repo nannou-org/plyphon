@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/nannou-org/plyphon/compare/plyphon-v0.2.0...plyphon-v0.2.1) - 2026-12-03
+
+### Other
+
+- Fill an undersized PreparePartConv buffer's in-range part
+- Port PreparePartConv from scsynth
+- Run buffer generators against live samples
+- Never fire Impulse on a NaN phase, as scsynth's Impulse_testWrapPhase does
+- Port the LF oscillators exactly from scsynth
+- Pin IEnvGen's x86 int casts to compiled scsynth
+- Keep only the IEnvGen tests that pin distinct scsynth paths
+- Port IEnvGen exactly from scsynth
+- Pin EnvGen's x86 ramp lanes and int casts to compiled scsynth
+- Port EnvGen exactly from scsynth
+- Match scsynth node notifications and tree dumps
+- Run done actions on group neighbours at once, trace groups and drop the node-op cap, as scsynth does
+- Run done actions through scsynth's node calc functions
+- Apply a constructor's done action as scsynth does
+- Flush LagControl's one-pole with zapgremlins, as scsynth does
+
 ## [0.2.0](https://github.com/nannou-org/plyphon/compare/plyphon-v0.1.2...plyphon-v0.2.0) - 2026-09-26
 
 ### Added
