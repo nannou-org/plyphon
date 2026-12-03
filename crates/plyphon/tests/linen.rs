@@ -83,8 +83,8 @@ fn attack_hold_release_then_free_match_scsynth() {
     assert_eq!(released[0], 0x3f4ccccd);
     assert_eq!(released[1..], RELEASE);
 
-    // Block 26 finishes the envelope and fires done action 2.
-    let _ = block_values(&mut world, 1);
+    // Block 26 finishes the envelope and fires done action 2; block 27's walk deletes the synth.
+    let _ = block_values(&mut world, 2);
     nrt.process();
     let mut ended = false;
     while let Some(event) = nrt.poll() {
@@ -113,7 +113,8 @@ fn a_gate_at_or_below_minus_one_cuts_off_over_minus_gate_minus_one_seconds() {
 #[test]
 fn a_gate_at_or_below_minus_one_at_the_start_releases_at_once() {
     // `gate = -1.01` sets the early-release stage before the constructor calc, which then starts a
-    // 0.01 s (7-calc) release from level 0; the envelope finishes on block 8.
+    // 0.01 s (7-calc) release from level 0; the envelope finishes on block 8, and block 9's walk
+    // deletes the synth.
     let (mut controller, mut nrt, mut world) = engine(Options {
         output_channels: 1,
         ..Options::default()
@@ -122,13 +123,13 @@ fn a_gate_at_or_below_minus_one_at_the_start_releases_at_once() {
     let node = controller
         .synth_new("linen", ROOT_GROUP_ID, AddAction::Tail)
         .expect("synth_new");
-    let values = block_values(&mut world, 7);
+    let values = block_values(&mut world, 8);
     assert!(values.iter().all(|&b| b == 0), "silent while releasing");
     nrt.process();
     while let Some(event) = nrt.poll() {
         assert!(
             !matches!(event, Event::NodeEnded(n) if n.node == node),
-            "still releasing after 7 blocks"
+            "not deleted after 8 blocks"
         );
     }
     let _ = block_values(&mut world, 1);
@@ -137,5 +138,5 @@ fn a_gate_at_or_below_minus_one_at_the_start_releases_at_once() {
     while let Some(event) = nrt.poll() {
         ended |= matches!(event, Event::NodeEnded(n) if n.node == node);
     }
-    assert!(ended, "the early release frees the synth on block 8");
+    assert!(ended, "the early release frees the synth on block 9");
 }

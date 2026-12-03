@@ -21,6 +21,7 @@
 #[macro_use]
 extern crate alloc;
 
+pub mod bgen;
 pub mod buffer;
 pub mod bus;
 #[cfg(feature = "fft")]

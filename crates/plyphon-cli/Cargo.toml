@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 # Enable `fft` so the server registers the FFT/IFFT/PV_* units (it pulls `std` too).
 plyphon = { workspace = true, features = ["fft"] }
-plyphon-osc.workspace = true
+plyphon-osc = { workspace = true, features = ["fft"] }
 plyphon-buffers.workspace = true
 scgf.workspace = true
 cpal.workspace = true

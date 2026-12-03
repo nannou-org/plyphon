@@ -10,6 +10,7 @@ repository.workspace = true
 
 [features]
 default = ["std"]
+fft = ["std", "plyphon/fft"]
 std = ["plyphon/std", "plyphon-buffers/std", "plyphon-dsp/std", "rosc/std", "thiserror/std"]
 
 [dependencies]

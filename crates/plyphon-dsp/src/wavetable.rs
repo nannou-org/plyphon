@@ -66,9 +66,9 @@ pub fn lookup_cycle(table: &[f32], phase: f32) -> f32 {
 /// pair `(2·s[i] - s[i+1], s[i+1] - s[i])`, so `N` samples yield `2N` floats and a read at fractional
 /// position `i + frac` is the single multiply-add `a + b·(1 + frac)` (see [`lookup_wavetable`]).
 ///
-/// This is exactly scsynth's `add_wpartial` transform (`OscUGens.cpp`), so `/b_gen …  wavetable`
-/// produces byte-identical tables. `samples` is treated as periodic: the last pair wraps `s[N-1]` to
-/// `s[0]`.
+/// This is the layout scsynth's `add_wpartial` writes (`OscUGens.cpp`), which `/b_gen … wavetable`
+/// computes per partial in `f64`, so its tables can differ from this in the last bit. `samples` is
+/// treated as periodic: the last pair wraps `s[N-1]` to `s[0]`.
 pub fn to_wavetable(samples: &[f32]) -> Vec<f32> {
     let n = samples.len();
     let mut wt = Vec::with_capacity(2 * n);

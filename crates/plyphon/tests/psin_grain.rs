@@ -64,10 +64,11 @@ fn grain_matches_scsynth_and_frees_its_synth() {
         "silent after the grain"
     );
 
+    world.fill(&mut third, 1);
     nrt.process();
     let mut ended = false;
     while let Some(event) = nrt.poll() {
         ended |= matches!(event, Event::NodeEnded(n) if n.node == node);
     }
-    assert!(ended, "the block the grain ends in frees the synth");
+    assert!(ended, "the block after the grain ends deletes the synth");
 }

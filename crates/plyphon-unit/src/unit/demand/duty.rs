@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::error::BuildError;
 use crate::unit::demand::{DemandAccess, DemandWorld, demand_next, demand_reset};
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec};
+use crate::unit::{BuiltUnit, DoneAction, Inputs, NodeOpSink, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::rate::Rate;
 
 /// The `reset` input of `Duty`/`TDuty` read once per block (scsynth's `_dk` calc, a control- or
@@ -138,38 +138,41 @@ impl Duty {
     const LEVEL: usize = 3;
 
     /// Demand the next duration (in frames) and level when the count elapses, as scsynth's
-    /// `count = DEMANDINPUT_A(duty_dur) * sr + count`. Returns the done action to apply if either
-    /// source is exhausted. Takes `ins`/`demand`/`world` as disjoint borrows so the caller can hold
-    /// its output scratch at the same time (audio rate writes per sample).
+    /// `count = DEMANDINPUT_A(duty_dur) * sr + count`. scsynth calls DoneAction for each exhausted
+    /// source, including when both run out together.
     fn refill(
         &mut self,
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
         sr: f32,
-    ) -> DoneAction {
-        let mut done = DoneAction::Nothing;
+        ops: &mut NodeOpSink<'_>,
+    ) {
         // An exhausted dur stream poisons the count: `count <= 0` is never true again, so the unit
         // freezes on its held level and `doneAction` fires exactly once. Only a reset (`count = 0`)
         // revives it.
         self.count += demand_next(ins, demand, world, Self::DUR) * sr;
         if self.count.is_nan() {
-            done = DoneAction::from_code(ins.control(Self::DONE));
+            ops.done(
+                world.node_id,
+                DoneAction::from_code(ins.control(Self::DONE)),
+            );
         }
         // The level is still pulled (and output) on the exhausting refill, as in scsynth.
         let level = demand_next(ins, demand, world, Self::LEVEL);
         if level.is_nan() {
             // An exhausted level stream holds the previous value and *also* fires `doneAction`
             // (scsynth's `if (sc_isnan(x)) { x = prevout; DoneAction(...); }`).
-            done = done.max(DoneAction::from_code(ins.control(Self::DONE)));
+            ops.done(
+                world.node_id,
+                DoneAction::from_code(ins.control(Self::DONE)),
+            );
         } else {
             self.level = level;
         }
-        done
     }
 
-    /// One frame of scsynth's calc: the reset stage, a refill when the count has elapsed, then the
-    /// held level. Returns the frame's output and any done action.
+    /// One frame of scsynth's calc: reset, refill when the count elapses, then output the held level.
     fn frame(
         &mut self,
         frame: usize,
@@ -177,7 +180,8 @@ impl Duty {
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
         sr: f32,
-    ) -> (f32, DoneAction) {
+        ops: &mut NodeOpSink<'_>,
+    ) -> f32 {
         reset_stage(
             self.reset_mode,
             frame,
@@ -189,12 +193,11 @@ impl Duty {
             (Self::RESET, Self::LEVEL, Self::DUR),
             sr,
         );
-        let mut done = DoneAction::Nothing;
         if self.count <= 0.0 {
-            done = self.refill(ins, demand, world, sr);
+            self.refill(ins, demand, world, sr, ops);
         }
         self.count -= 1.0;
-        (self.level, done)
+        self.level
     }
 }
 
@@ -230,7 +233,6 @@ impl Unit for Duty {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let mut done = DoneAction::Nothing;
         let sr = frame_rate(ctx, self.audio != 0) as f32;
         // The demand sources' world reach, built once from disjoint `ctx` fields (buffers/node_msgs);
         // the per-sample output borrow (`ctx.outs`) and the pull borrows (`ctx.ins`/`ctx.demand`) are
@@ -247,16 +249,26 @@ impl Unit for Duty {
         if self.audio != 0 {
             let out = ctx.outs.audio(0);
             for (i, o) in out.iter_mut().enumerate() {
-                let (x, action) = self.frame(i, &ctx.ins, &mut ctx.demand, &mut world, sr);
-                *o = x;
-                done = done.max(action);
+                *o = self.frame(
+                    i,
+                    &ctx.ins,
+                    &mut ctx.demand,
+                    &mut world,
+                    sr,
+                    &mut ctx.node_ops,
+                );
             }
         } else {
-            let (x, action) = self.frame(0, &ctx.ins, &mut ctx.demand, &mut world, sr);
-            *ctx.outs.control(0) = x;
-            done = action;
+            *ctx.outs.control(0) = self.frame(
+                0,
+                &ctx.ins,
+                &mut ctx.demand,
+                &mut world,
+                sr,
+                &mut ctx.node_ops,
+            );
         }
-        done
+        DoneAction::Nothing
     }
 }
 
@@ -271,7 +283,8 @@ impl UnitDef for DutyCtor {
             prev_reset: 0.0,
             audio: (ctx.rate == Rate::Audio) as u32,
             reset_mode: reset_mode(ctx, Duty::RESET),
-        }))
+        })
+        .with_node_ops(2))
     }
 }
 
@@ -309,25 +322,28 @@ impl TDuty {
     const GAP_FIRST: usize = 4;
 
     /// Demand the next duration (in frames) and level at a boundary, emitting the level as a
-    /// one-frame impulse. Returns the done action if the duration source is exhausted.
+    /// one-frame impulse. An exhausted duration requests the done action.
     fn fire(
         &mut self,
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
         sr: f32,
-    ) -> (f32, DoneAction) {
-        let mut done = DoneAction::Nothing;
+        ops: &mut NodeOpSink<'_>,
+    ) -> f32 {
         // As in [`Duty::refill`], an exhausted dur stream poisons the count so the unit freezes
         // (emitting `0`) after firing `doneAction` once; a reset revives it. Unlike `Duty`,
         // scsynth's `TDuty_Ctor` polls nothing up front, so the very first boundary fires
         // `doneAction` too.
         self.count += demand_next(ins, demand, world, Self::DUR) * sr;
         if self.count.is_nan() {
-            done = DoneAction::from_code(ins.control(Self::DONE));
+            ops.done(
+                world.node_id,
+                DoneAction::from_code(ins.control(Self::DONE)),
+            );
         }
         let level = demand_next(ins, demand, world, Self::LEVEL);
-        (if level.is_nan() { 0.0 } else { level }, done)
+        if level.is_nan() { 0.0 } else { level }
     }
 
     /// One frame of scsynth's calc: the reset stage, then an impulse when the count has elapsed.
@@ -338,7 +354,8 @@ impl TDuty {
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
         sr: f32,
-    ) -> (f32, DoneAction) {
+        ops: &mut NodeOpSink<'_>,
+    ) -> f32 {
         reset_stage(
             self.reset_mode,
             frame,
@@ -351,9 +368,9 @@ impl TDuty {
             sr,
         );
         let out = if self.count <= 0.0 {
-            self.fire(ins, demand, world, sr)
+            self.fire(ins, demand, world, sr, ops)
         } else {
-            (0.0, DoneAction::Nothing)
+            0.0
         };
         self.count -= 1.0;
         out
@@ -392,7 +409,6 @@ impl Unit for TDuty {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let mut done = DoneAction::Nothing;
         let sr = frame_rate(ctx, self.audio != 0) as f32;
         let mut world = DemandWorld {
             buffers: &mut *ctx.buffers,
@@ -406,16 +422,26 @@ impl Unit for TDuty {
         if self.audio != 0 {
             let out = ctx.outs.audio(0);
             for (i, o) in out.iter_mut().enumerate() {
-                let (x, action) = self.frame(i, &ctx.ins, &mut ctx.demand, &mut world, sr);
-                *o = x;
-                done = done.max(action);
+                *o = self.frame(
+                    i,
+                    &ctx.ins,
+                    &mut ctx.demand,
+                    &mut world,
+                    sr,
+                    &mut ctx.node_ops,
+                );
             }
         } else {
-            let (x, action) = self.frame(0, &ctx.ins, &mut ctx.demand, &mut world, sr);
-            *ctx.outs.control(0) = x;
-            done = action;
+            *ctx.outs.control(0) = self.frame(
+                0,
+                &ctx.ins,
+                &mut ctx.demand,
+                &mut world,
+                sr,
+                &mut ctx.node_ops,
+            );
         }
-        done
+        DoneAction::Nothing
     }
 }
 
@@ -432,6 +458,7 @@ impl UnitDef for TDutyCtor {
             audio: (ctx.rate == Rate::Audio) as u32,
             gap_first: gap_first as u32,
             reset_mode: reset_mode(ctx, TDuty::RESET),
-        }))
+        })
+        .with_node_ops(2))
     }
 }

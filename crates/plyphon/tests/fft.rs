@@ -230,12 +230,17 @@ fn fft_signal_def(winsize: f32, watch_done: bool) -> SynthDef {
         ),
     ];
     if watch_done {
+        // `FreeSelfWhenDone` would never free the synth: its constructor sees the done flag the
+        // failed constructor set, and frees (which `Graph_FirstCalc` undoes) and clears at once
+        // (TriggerUGens.cpp:2410-2433), so `FreeSelf` watches `Done` instead.
         units.push(UnitSpec::new(
-            "FreeSelfWhenDone",
+            "Done",
             Rate::Control,
             vec![InputRef::Unit { unit: 1, output: 0 }],
             1,
         ));
+        let done = InputRef::Unit { unit: 4, output: 0 };
+        units.push(UnitSpec::new("FreeSelf", Rate::Control, vec![done], 1));
     }
     SynthDef {
         name: "fft-signal".to_string(),
@@ -312,7 +317,7 @@ fn an_fft_started_before_its_chain_buffer_stays_idle() {
 fn a_failed_fft_allocation_outputs_no_frames_and_marks_the_unit_done() {
     // A unit pool too small for the FFT's rings: scsynth's `ClearFFTUnitIfMemFailed` switches the
     // unit to `FFT_ClearUnitOutputs` (`-1`, so no downstream unit sees a frame) and sets its done
-    // flag, which `FreeSelfWhenDone` acts on.
+    // flag, which `Done` reads.
     let small = Options {
         unit_pool_bytes: 1024,
         ..opts()

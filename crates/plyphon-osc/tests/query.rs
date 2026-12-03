@@ -612,13 +612,74 @@ fn g_dump_tree_feeds_the_sink_not_osc() {
     );
     let text = captured.borrow();
     assert!(
-        text.contains("synth sine"),
+        text.contains("1000 sine"),
         "dump text should name the synth, got {text:?}"
     );
     assert!(
         text.contains("1000"),
         "dump text should list the synth id, got {text:?}"
     );
+}
+
+/// SC_Group.cpp's dumps at ad64eee, compiled: `(group, flag)` pairs, a nested group's own dump with
+/// the other flag, and the name of a synth freed in the dump's block.
+#[test]
+fn g_dump_tree_prints_what_scsynth_prints() {
+    let (mut d, mut controller, mut nrt, mut world) = engine_1ch();
+    let (c, u) = (InputRef::Constant, |unit| InputRef::Unit {
+        unit,
+        output: 0,
+    });
+    let out = |unit| UnitSpec::new("Out", Rate::Audio, vec![c(0.), u(unit)], 0);
+    let ar = |name: &str, inputs| UnitSpec::new(name, Rate::Audio, inputs, 1);
+    let def = |name: &str, params: &[(&str, f32)], units| SynthDef {
+        name: name.into(),
+        params: params.iter().map(|&(n, v)| Param::control(n, v)).collect(),
+        units,
+    };
+    controller.add_synthdef(def(
+        "p",
+        &[("freq", 440.)],
+        vec![ar("DC", vec![c(1.)]), out(0)],
+    ));
+    let q = [("x", -0.), ("y", 0.), ("z", 0.)];
+    controller.add_synthdef(def("q", &q, vec![ar("DC", vec![c(2.)]), out(0)]));
+    let dseq = |v| UnitSpec::new("Dseq", Rate::Demand, vec![c(1.), c(v)], 1);
+    let duty = UnitSpec::new("Duty", Rate::Control, vec![u(0), c(0.), c(4.), u(1)], 1);
+    let units = vec![dseq(0.), dseq(1.), duty, ar("DC", vec![u(2)]), out(3)];
+    controller.add_synthdef(def("killer", &[], units));
+    let text = Rc::new(RefCell::new(String::new()));
+    let sink = text.clone();
+    d.set_dump_sink(Box::new(move |t: &str| sink.borrow_mut().push_str(t)));
+    for msg in [
+        "/g_new 10 1 0",
+        "/s_new killer 101 1 10",
+        "/s_new p 102 1 10",
+        "/g_new 20 1 10",
+        "/s_new q 103 1 20",
+        "/n_set 103 1 0.0001",
+        "/n_map 103 2 3",
+        "/g_dumpTree 20 1 10 0",
+    ] {
+        let mut words = msg.split(' ');
+        let addr = words.next().unwrap();
+        let args = words.map(|w| match (w.parse(), w.parse()) {
+            (Ok(i), _) => OscType::Int(i),
+            (_, Ok(f)) => OscType::Float(f),
+            _ => OscType::String(w.into()),
+        });
+        d.apply_bytes(&mut controller, &osc(addr, args.collect()))
+            .unwrap();
+    }
+    render(&mut world, 1);
+    nrt.process();
+    while let Some(event) = nrt.poll() {
+        d.notify(event);
+    }
+    drain_replies(&mut d, &mut controller, &mut nrt);
+    let expected = "NODE TREE Group 10\n   101 killer\n   102 p\n   20 group\nNODE TREE Group 20\n   \
+        103 q\n     x: -0 y: 9.9999997473788e-05 z: c3\nEND NODE TREE Group 20\nEND NODE TREE Group 10\n";
+    assert_eq!(*text.borrow(), expected);
 }
 
 #[test]

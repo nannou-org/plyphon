@@ -4,8 +4,7 @@
 //! consecutive `fftsize / 2`-sample partitions, each zero-padded to `fftsize` and forward-transformed,
 //! one `fftsize`-float packed spectrum after another - the layout scsynth's `PreparePartConv` buffer
 //! generator writes (`/b_gen ... PreparePartConv srcbuf fftsize`, sized by
-//! `PartConv.calcBufSize(fftsize, irbuffer)`). plyphon's `/b_gen` does not provide that generator,
-//! so the spectra must be written into the buffer directly.
+//! `PartConv.calcBufSize(fftsize, irbuffer)`).
 //!
 //! The input is collected `fftsize / 2` samples at a time; each full half-frame is zero-padded and
 //! transformed, and its spectrum is multiplied by every partition's spectrum and accumulated into a

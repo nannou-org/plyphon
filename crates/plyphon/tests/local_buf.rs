@@ -518,6 +518,9 @@ fn a_later_local_buf_keeps_an_earlier_buffers_writes() {
 fn a_local_buf_the_pool_cannot_hold_outputs_minus_one_and_is_done() {
     // scsynth's `LocalBuf_Ctor`: `fbufnum = -1` when the allocation fails. The unit reports done,
     // so a watcher frees the synth; the huge and non-finite shapes fail without panicking.
+    // `FreeSelfWhenDone` would never free the synth: its constructor sees the done flag the
+    // failed constructor set, and frees (which `Graph_FirstCalc` undoes) and clears at once
+    // (TriggerUGens.cpp:2410-2433), so `FreeSelf` watches `Done` instead.
     for frames in [1.0e9, 1.0e30, f32::INFINITY] {
         let (mut controller, mut nrt, mut world) = engine(opts());
         controller.add_synthdef(SynthDef {
@@ -527,13 +530,15 @@ fn a_local_buf_the_pool_cannot_hold_outputs_minus_one_and_is_done() {
                 local_buf(2.0, frames),
                 UnitSpec::new("K2A", Rate::Audio, vec![u(0)], 1),
                 out(1),
-                UnitSpec::new("FreeSelfWhenDone", Rate::Control, vec![u(0)], 1),
+                UnitSpec::new("Done", Rate::Control, vec![u(0)], 1),
+                UnitSpec::new("FreeSelf", Rate::Control, vec![u(3)], 1),
             ],
         });
         let id = controller
             .synth_new("huge", ROOT_GROUP_ID, AddAction::Tail)
             .expect("synth_new");
         assert_eq!(first_sample(&mut world), -1.0, "frames {frames}: no buffer");
+        first_sample(&mut world);
         let mut ended = false;
         while let Some(event) = nrt.poll() {
             ended |= matches!(event, plyphon::Event::NodeEnded(info) if info.node == id);

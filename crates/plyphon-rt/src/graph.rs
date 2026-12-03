@@ -34,11 +34,11 @@ use plyphon_dsp::ops;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_dsp::rng::Rng;
 use plyphon_dsp::wavetable::Wavetables;
-use plyphon_unit::graphdef::{BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta};
+use plyphon_unit::graphdef::{BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, Span};
 use plyphon_unit::unit::{
     self, Aux, AuxAlloc, DemandAccess, DemandWorld, DoneAction, DoneState, InitCtx, Inputs,
-    LocalBufs, LocalBus, NodeMsg, NodeMsgSink, NodeOp, NodeOpSink, Outputs, ProcessCtx, RgenId,
-    Trigger, TriggerSink,
+    LocalBufs, LocalBus, NodeMsg, NodeMsgSink, NodeOp, NodeOpKind, NodeOpSink, Outputs, ProcessCtx,
+    RgenId, Trigger, TriggerSink,
 };
 
 /// The pool type the engine uses: a heap-backed rt-pool of 64-byte-aligned blocks.
@@ -164,17 +164,27 @@ pub(crate) struct Block<'a> {
     pub node_msgs: &'a mut Vec<NodeMsg>,
     /// Cap on node messages per block; pushes past it are dropped so the audio thread never reallocates.
     pub node_msg_cap: usize,
-    /// World-shared sink for node ops (`Free`/`Pause` by id) emitted this block, applied after walk.
+    /// World-shared sink for the node ops (`Free`/`Pause` by id, and done actions) one synth emits,
+    /// applied by the tree walk once the synth's block is computed.
     pub node_ops: &'a mut Vec<NodeOp>,
-    /// Cap on node ops per block; pushes past it are dropped so the audio thread never reallocates.
+    /// Cap on node ops per synth block; pushes past it are dropped so the audio thread never
+    /// reallocates.
     pub node_op_cap: usize,
     /// World-shared sink for `/n_trace` dump records emitted this block (empty unless a node is being
     /// traced), drained into the reply ring after the walk.
     pub trace: &'a mut Vec<Reply>,
     /// Cap on trace records per block; pushes past it are dropped so the audio thread never reallocates.
     pub trace_cap: usize,
-    /// Live synth count at the start of this block, surfaced to `NumRunningSynths`.
+    /// Pre-allocated records from the groups dumping their traversal this block.
+    pub tree_dump: &'a mut Vec<Reply>,
+    /// Live synth count when the current synth's block starts (scsynth's `mNumGraphs`), surfaced to
+    /// `NumRunningSynths`.
     pub running_synths: usize,
+    /// Synths under the current synth's previous sibling if it is a group, else `0`: what done
+    /// actions 5 and 11 delete at once (`Group_DeleteAll`, `Group_DeepFreeGraphs`).
+    pub prev_group_synths: usize,
+    /// As `prev_group_synths`, for the next sibling and done actions 6 and 12.
+    pub next_group_synths: usize,
 }
 
 /// A live synth instance.
@@ -189,21 +199,20 @@ pub struct Graph {
     aux: AuxSlots,
     /// The shared, immutable compiled def.
     def: Arc<GraphDef>,
+    /// The def-table slot the synth was created from (its def name in a tree dump).
+    def_id: u32,
     /// Whether the constructor pass has run: every unit's
     /// [`Unit::init`](plyphon_unit::unit::Unit::init), in SynthDef order on the first control
     /// block, before any unit's first calc (scsynth's `Graph_FirstCalc`).
     initialized: bool,
     /// The within-block sample offset at which this synth was created (scsynth's node `mSampleOffset`).
-    /// Surfaced to its units on the first block only, so `OffsetOut` onsets sample-exactly; 0 for an
-    /// immediately-created synth.
+    /// Surfaced to its units' constructors and first calc only, so `OffsetOut` onsets sample-exactly;
+    /// 0 for an immediately-created synth.
     sample_offset: usize,
     /// The fractional (sub-sample) part of that creation offset (scsynth's node `mSubsampleOffset`),
-    /// in `[0, 1)`; surfaced to the first block only, where a `SubsampleOffset` UGen reads it. 0 for
+    /// in `[0, 1)`; surfaced like `sample_offset`, where a `SubsampleOffset` UGen reads it. 0 for
     /// an immediately-created synth.
     subsample_offset: f32,
-    /// One-shot `/n_trace` request: when set, the next [`process`](Self::process) dumps each unit's
-    /// inputs/outputs and clears it (scsynth's one-block `Graph_CalcTrace`).
-    trace: bool,
     /// Which of the World's random streams this synth draws from (scsynth's `mRGen`): stream 0
     /// until a `RandID` selects another.
     rgen: u32,
@@ -217,6 +226,7 @@ impl Graph {
         block: Region,
         aux: AuxSlots,
         def: Arc<GraphDef>,
+        def_id: u32,
         sample_offset: usize,
         subsample_offset: f32,
     ) -> Self {
@@ -225,10 +235,10 @@ impl Graph {
             local_samples: 0,
             aux,
             def,
+            def_id,
             initialized: false,
             sample_offset,
             subsample_offset,
-            trace: false,
             rgen: 0,
         }
     }
@@ -239,17 +249,19 @@ impl Graph {
         (self.block, self.aux)
     }
 
-    /// Request a one-block `/n_trace` dump on this synth's next [`process`](Self::process).
-    pub(crate) fn set_trace(&mut self) {
-        self.trace = true;
-    }
-
     /// Compute one control block for the synth with client id `node_id` (surfaced to side-effecting
-    /// units like `SendTrig`). Returns the strongest [`DoneAction`] any of its units requested.
+    /// units like `SendTrig`): construct every unit if this is the synth's first block, then, if
+    /// `calc`, run the block, dumping each unit's I/O if `tracing` (scsynth's `Graph_CalcTrace`).
+    /// The node ops the units emit, each done action they request among them, land in
+    /// `block.node_ops` in unit order. Returns how many of them the constructors emitted.
     #[must_use]
-    pub(crate) fn process(&mut self, block: &mut Block<'_>, node_id: i32) -> DoneAction {
-        // A one-shot `/n_trace`: dump this block's per-unit I/O, then clear (scsynth's `Graph_CalcTrace`).
-        let tracing = core::mem::take(&mut self.trace);
+    pub(crate) fn process(
+        &mut self,
+        block: &mut Block<'_>,
+        node_id: i32,
+        calc: bool,
+        tracing: bool,
+    ) -> usize {
         let rgen = &mut self.rgen;
         let num_rgens = block.rgens.len() as u32;
         let aux_slots = &mut self.aux.0;
@@ -277,7 +289,7 @@ impl Graph {
         }) = carve(block.pool, &self.block, &layout, self.local_samples)
         else {
             // Unreachable: the layout's spans are contiguous and disjoint by construction.
-            return DoneAction::Nothing;
+            return block.node_ops.len();
         };
         // Audio wires and output scratch are World-shared (separate allocations), reused per graph.
         let audio = &mut *block.wire_scratch;
@@ -299,15 +311,18 @@ impl Graph {
         // The constructor pass runs on the very first tick only; tracked across ticks.
         let first_block = !self.initialized;
         self.initialized = true;
-        let mut done = DoneAction::Nothing;
+        let mut ctor_ops = block.node_ops.len();
+        let mut seen = ctor_ops;
 
         for tick in 0..num_ticks {
             // The first block's first tick constructs every unit before the block's calc (below).
             let first = first_block && tick == 0;
-            // The node's creation offset applies only to that very first tick (`OffsetOut` delays the
-            // onset by it); later ticks/blocks start at the boundary.
-            let sample_offset = if first { self.sample_offset } else { 0 };
-            let subsample_offset = if first { self.subsample_offset } else { 0.0 };
+            // The node's creation offset applies to the constructors and the first calc tick
+            // (`OffsetOut` delays the onset by it); later ticks/blocks start at the boundary.
+            let (sample_offset, subsample_offset) = match tick {
+                0 => (self.sample_offset, self.subsample_offset),
+                _ => (0, 0.0),
+            };
 
             // Apply control-bus mappings (`/n_map`): a mapped parameter takes the bus's current value.
             for (p, &bus) in pmaps.iter().enumerate() {
@@ -384,7 +399,8 @@ impl Graph {
             // scalar-rate one: scsynth calculates it only in its constructor, leaving it out of the
             // calc list.
             let construct_order = if first { def.constructor_units() } else { &[] };
-            for step in 0..construct_order.len() + def.units().len() {
+            let calc_units = if calc { def.units().len() } else { 0 };
+            for step in 0..construct_order.len() + calc_units {
                 let construct = step < construct_order.len();
                 let i = match construct_order.get(step) {
                     None => step - construct_order.len(),
@@ -450,7 +466,7 @@ impl Graph {
                     );
                     let Some(spans) = carve(block.pool, &self.block, &layout, self.local_samples)
                     else {
-                        return DoneAction::Nothing;
+                        return block.node_ops.len();
                     };
                     Spans {
                         state_arena,
@@ -551,7 +567,7 @@ impl Graph {
                     scratch[..v.outputs.len()].fill(0.0);
                 }
                 // Scoped so the context's borrows of the scratch/buses/demand arena end before we publish.
-                done = done.max(if silenced {
+                let action = if silenced {
                     DoneAction::Nothing
                 } else {
                     let mut ctx = ProcessCtx {
@@ -601,7 +617,27 @@ impl Graph {
                     } else {
                         (v.process)(state, &mut ctx)
                     }
-                });
+                };
+                NodeOpSink::new(&mut *block.node_ops, block.node_op_cap).done(node_id, action);
+                // `Group_DeleteAll`/`Group_DeepFreeGraphs` of a neighbouring group delete its synths
+                // at once, so a later unit's `NumRunningSynths` reads the lower `mNumGraphs`.
+                for op in &block.node_ops[seen..] {
+                    block.running_synths -= match op.kind {
+                        NodeOpKind::Done(
+                            DoneAction::FreeSelfAndFreeAllPrev
+                            | DoneAction::FreeSelfAndDeepFreePrev,
+                        ) => core::mem::take(&mut block.prev_group_synths),
+                        NodeOpKind::Done(
+                            DoneAction::FreeSelfAndFreeAllNext
+                            | DoneAction::FreeSelfAndDeepFreeNext,
+                        ) => core::mem::take(&mut block.next_group_synths),
+                        _ => 0,
+                    };
+                }
+                seen = block.node_ops.len();
+                if construct {
+                    ctor_ops = block.node_ops.len();
+                }
                 if silenced || matches!(slot.as_deref(), Some(AuxSlot::Failed)) {
                     scratch[..v.outputs.len() * calc_len].fill(v.cleared_output);
                     done_flag = 1;
@@ -643,6 +679,11 @@ impl Graph {
             if tracing && tick == 0 {
                 push_trace(block.trace, block.trace_cap, Reply::TraceEnd);
             }
+            // scsynth's `Graph_NullFirstCalc`: the constructors only. `TrigControl_Ctor` leaves its
+            // control as it is.
+            if !calc {
+                break;
+            }
             // `TrigControl`: now that the units have read them, zero each trigger param's value slot,
             // so a `/n_set` is seen for exactly the control tick it lands in and reads `0` after
             // (scsynth's "output then zero the control").
@@ -650,7 +691,11 @@ impl Graph {
                 ctrl[slot as usize] = 0.0;
             }
         }
-        done
+        if calc {
+            self.sample_offset = 0;
+            self.subsample_offset = 0.0;
+        }
+        ctor_ops
     }
 
     /// Set control parameter `param` to `value`. No-op if out of range. Allocation-free (RT-safe).
@@ -667,6 +712,23 @@ impl Graph {
         let &wire = self.def.param_wires().get(param)?;
         let bytes = &pool.slice(&self.block)[self.def.layout().control.range()];
         cast_slice::<u8, f32>(bytes).get(wire as usize).copied()
+    }
+
+    /// The def-table slot the synth was created from.
+    pub(crate) fn def_id(&self) -> u32 {
+        self.def_id
+    }
+
+    /// The bus control `param` is mapped to, if any, and whether it is an audio bus (`/n_mapa`).
+    pub(crate) fn control_map(&self, pool: &Pool, param: usize) -> Option<(u32, bool)> {
+        let block = pool.slice(&self.block);
+        let layout = self.def.layout();
+        let bus = |span: Span| {
+            let maps = cast_slice::<u8, u32>(&block[span.range()]);
+            maps.get(param).copied().filter(|&bus| bus != u32::MAX)
+        };
+        let audio = bus(layout.amaps).map(|bus| (bus, true));
+        audio.or_else(|| bus(layout.pmaps).map(|bus| (bus, false)))
     }
 
     /// Number of control parameters this synth exposes (scsynth's "controls").

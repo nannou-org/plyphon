@@ -147,6 +147,8 @@ pub struct Controller {
     max_synthdefs: usize,
     max_wire_bufs: usize,
     max_unit_outputs: usize,
+    /// Capacity of the World's node-op buffer, grown by a def that can emit more in one block.
+    node_op_capacity: usize,
     tx: Producer<TimedCommand>,
     /// The time tag applied to commands while a scheduling window is open (see
     /// [`Controller::begin_scheduled`]); [`CommandTime::Immediate`] otherwise.
@@ -176,6 +178,7 @@ impl Controller {
             max_synthdefs: options.max_synthdefs,
             max_wire_bufs: options.max_wire_bufs,
             max_unit_outputs: options.max_unit_outputs,
+            node_op_capacity: options.max_nodes.max(1),
             tx,
             schedule: CommandTime::Immediate,
             // Client node ids start above the root group (id 0).
@@ -281,6 +284,14 @@ impl Controller {
         }
         self.defs.insert(def);
         self.reap_retired_defs();
+    }
+
+    /// The name of the def compiled into def-table slot `def_id`, if it is still there.
+    pub fn def_name(&self, def_id: u32) -> Option<&str> {
+        let mut names = self.def_ids.iter();
+        names
+            .find(|&(_, &id)| id == def_id)
+            .map(|(name, _)| name.as_str())
     }
 
     /// Look up a registered synth definition (e.g. to resolve a parameter index by name).
@@ -464,11 +475,16 @@ impl Controller {
             }
         };
         let def = Arc::new(graphdef);
+        let max_node_ops = def.max_node_ops();
+        let node_ops =
+            (max_node_ops > self.node_op_capacity).then(|| Vec::with_capacity(max_node_ops));
         self.send_now(Command::DefineGraphDef {
             def_id,
             def: Arc::clone(&def),
+            node_ops,
         })
         .map_err(|_| SynthNewError::QueueFull)?;
+        self.node_op_capacity = self.node_op_capacity.max(max_node_ops);
         let pool_slots = def.num_pool_slots();
         self.pool_slots[def_id as usize] = pool_slots;
         self.compiled.insert(def_name.to_string(), def);
@@ -747,6 +763,63 @@ impl Controller {
             src,
             src_start,
             count,
+        })
+    }
+
+    /// Copy live frames as scsynth's `/b_gen "copy"` does.
+    pub fn buffer_generate_copy(
+        &mut self,
+        dst: usize,
+        dst_start: i32,
+        src: usize,
+        src_start: i32,
+        count: i32,
+    ) -> Result<(), QueueFull> {
+        self.send(Command::GenerateBufferCopy {
+            dst,
+            dst_start,
+            src,
+            src_start,
+            count,
+        })
+    }
+
+    /// Apply a harmonic generator to the live buffer, after any earlier queued writes.
+    pub fn buffer_generate(
+        &mut self,
+        index: usize,
+        generator: plyphon_dsp::bgen::BufferGenerator,
+        flags: i32,
+        args: Box<[f32]>,
+    ) -> Result<(), QueueFull> {
+        self.send(Command::GenerateBuffer {
+            index,
+            generator,
+            flags,
+            args,
+        })
+    }
+
+    /// Prepare a partitioned convolution IR from live buffer samples (scsynth's
+    /// `/b_gen "PreparePartConv"`).
+    #[cfg(feature = "fft")]
+    pub fn buffer_prepare_part_conv(
+        &mut self,
+        dst: usize,
+        src: usize,
+        fft_size: usize,
+    ) -> Result<(), QueueFull> {
+        // scfft_create refuses sizes outside its range. Non-power-of-two sizes can overrun the
+        // frame in scsynth's FFT, and sizes below two also make its partition divisor zero.
+        if !plyphon_dsp::fft::is_supported_size(fft_size) {
+            return Ok(());
+        }
+        // One FFT input frame, then one spectrum.
+        let workspace = Box::new(Buffer::zeroed(fft_size * 2, 1, 0.0));
+        self.send(Command::PreparePartConv {
+            dst,
+            src,
+            workspace,
         })
     }
 

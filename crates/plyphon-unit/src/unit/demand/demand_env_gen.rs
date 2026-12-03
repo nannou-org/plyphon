@@ -264,7 +264,6 @@ impl DemandEnvGen {
 
     /// scsynth's `DemandEnvGen_next_k`: a control-rate gate, over the calc's samples.
     fn next_k(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let mut done = DoneAction::Nothing;
         let mut world = DemandWorld {
             buffers: &mut *ctx.buffers,
             local_bufs: &mut ctx.local_bufs,
@@ -305,7 +304,10 @@ impl DemandEnvGen {
                 if release {
                     running = false;
                     release = false;
-                    done = done.max(DoneAction::from_code(ins.control(Self::DONE_ACTION)));
+                    ctx.node_ops.done(
+                        ctx.node_id,
+                        DoneAction::from_code(ins.control(Self::DONE_ACTION)),
+                    );
                 } else {
                     let dur = demand_next(ins, demand, &mut world, Self::DUR);
                     if dur.is_nan() {
@@ -353,12 +355,11 @@ impl DemandEnvGen {
         self.prev_reset = zreset;
         self.release = release as u32;
         self.phase = phase;
-        done
+        DoneAction::Nothing
     }
 
     /// scsynth's `DemandEnvGen_next_a`: an audio-rate gate, read (with `reset`) on every sample.
     fn next_a(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let mut done = DoneAction::Nothing;
         let mut world = DemandWorld {
             buffers: &mut *ctx.buffers,
             local_bufs: &mut ctx.local_bufs,
@@ -400,7 +401,10 @@ impl DemandEnvGen {
                 if release {
                     running = false;
                     release = false;
-                    done = done.max(DoneAction::from_code(ins.control(Self::DONE_ACTION)));
+                    ctx.node_ops.done(
+                        ctx.node_id,
+                        DoneAction::from_code(ins.control(Self::DONE_ACTION)),
+                    );
                 } else {
                     let dur = Self::demand_at(ins, demand, &mut world, Self::DUR, i);
                     if dur.is_nan() {
@@ -448,7 +452,7 @@ impl DemandEnvGen {
         self.prev_reset = prev_reset;
         self.release = release as u32;
         self.phase = phase;
-        done
+        DoneAction::Nothing
     }
 }
 
@@ -497,6 +501,7 @@ impl UnitDef for DemandEnvGenCtor {
         Ok(unit_spec(DemandEnvGen {
             gate_audio: (ctx.input_rates[DemandEnvGen::GATE] == Rate::Audio) as u32,
             ..DemandEnvGen::zeroed()
-        }))
+        })
+        .with_node_ops(1))
     }
 }

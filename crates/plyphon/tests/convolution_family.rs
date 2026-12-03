@@ -75,7 +75,7 @@ struct Rendered {
     ended: bool,
 }
 
-/// Render `case`: `PlayBuf -> unit -> [K2A] -> Out.ar(0, ...)` plus a `FreeSelfWhenDone` on the unit,
+/// Render `case`: `PlayBuf -> unit -> [K2A] -> Out.ar(0, ...)` plus `FreeSelf.kr(Done.kr(unit))`,
 /// setting every scheduled parameter before each block. A control-rate unit's outputs pass through
 /// `K2A`, whose block `b` starts at the unit's block `b - 1` value.
 fn render(case: &Case) -> Rendered {
@@ -127,12 +127,20 @@ fn render(case: &Case) -> Rendered {
         }
     }
     units.push(UnitSpec::new("Out", Rate::Audio, outs, 0));
+    // `FreeSelfWhenDone` would never free the synth: its constructor sees the done flag the
+    // failed constructor set, and frees (which `Graph_FirstCalc` undoes) and clears at once
+    // (TriggerUGens.cpp:2410-2433), so `FreeSelf` watches `Done` instead.
+    let done = InputRef::Unit {
+        unit: units.len() as u32,
+        output: 0,
+    };
     units.push(UnitSpec::new(
-        "FreeSelfWhenDone",
+        "Done",
         Rate::Control,
         vec![InputRef::Unit { unit: 1, output: 0 }],
         1,
     ));
+    units.push(UnitSpec::new("FreeSelf", Rate::Control, vec![done], 1));
     let def = SynthDef {
         name: "conv-family".to_string(),
         params,

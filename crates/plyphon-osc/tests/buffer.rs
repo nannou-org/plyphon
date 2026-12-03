@@ -647,7 +647,6 @@ fn b_gen_copy_duplicates_a_buffer() {
                 OscType::Int(0),
                 OscType::String("copy".to_string()),
                 OscType::Int(0),
-                OscType::Int(0),
                 OscType::Int(1),
                 OscType::Int(0),
                 OscType::Int(120),

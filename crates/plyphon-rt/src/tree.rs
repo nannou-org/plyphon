@@ -18,7 +18,7 @@ use hashbrown::HashMap;
 
 use crate::command::{NodeNotify, Reply};
 use crate::graph::{Block, Graph, Pool};
-use plyphon_unit::unit::DoneAction;
+use plyphon_unit::unit::{DoneAction, NodeOp, NodeOpKind};
 
 /// Where to place a node relative to a target, mirroring scsynth's `addAction` codes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -50,10 +50,34 @@ enum Placement {
     After { group: u32, node: u32 },
 }
 
-/// A node removed by a free, handed back to the caller: its tree position captured at the moment of
-/// removal (for `/n_end`, scsynth's `Node_StateMsg` before `Node_Remove`) and, for a synth, the
-/// graph whose pool block the caller reclaims via `dealloc`.
-pub(crate) type FreedNode = (NodeNotify, Option<Graph>);
+/// A node state change handed back to the caller, in the order scsynth's `Node_StateMsg` sends them.
+pub enum NodeChange {
+    /// A node removed by a free: its tree position captured at the moment of removal (for `/n_end`,
+    /// sent before `Node_Remove`) and, for a synth, the graph whose pool block the caller reclaims via
+    /// `dealloc`.
+    End(NodeNotify, Option<Graph>),
+    /// A node the walk resumed (`true`, `/n_on`) or paused (`false`, `/n_off`), and its position then.
+    Run(bool, NodeNotify),
+}
+
+/// A node's calc function - scsynth's `Node::mCalcFunc`, which decides what the walk does with it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Calc {
+    /// `Graph_FirstCalc`: construct every unit, then calc. Every new synth starts here.
+    First,
+    /// `Graph_NullFirstCalc`: construct every unit, then pause. A synth paused before its first block.
+    NullFirst,
+    /// `Graph_Calc` or `Group_Calc`.
+    Run,
+    /// `Graph_CalcTrace` or `Group_CalcTrace`: calc once with a `/n_trace` dump, then `Run`.
+    Trace,
+    /// One traversal with a tree dump, then `Group_Calc`.
+    DumpTree(bool),
+    /// `Node_NullCalc`: paused.
+    Null,
+    /// `Node_Delete`, which `Node_End` sets: the walk deletes the node when it next reaches it.
+    Delete,
+}
 
 /// A slot in the node arena.
 enum Slot {
@@ -61,13 +85,13 @@ enum Slot {
     Node(Node),
 }
 
-/// A tree node: its client id, sibling links, paused flag, and kind.
+/// A tree node: its client id, sibling links, calc function, and kind.
 struct Node {
     id: i32,
     parent: Option<u32>,
     prev: Option<u32>,
     next: Option<u32>,
-    paused: bool,
+    calc: Calc,
     kind: NodeKind,
 }
 
@@ -90,6 +114,18 @@ pub struct NodeTree {
     /// Live synth count (scsynth's `mNumGraphs`), maintained O(1) on add/free so `NumRunningSynths`
     /// can read it without an O(nodes) scan. Always equals `counts().0`.
     synth_count: usize,
+    /// The indents of scsynth's `Group_DumpNodeTree` and `Group_DumpNodeTreeAndControls`, each a
+    /// function-static `tabCount`.
+    dump_tabs: [u32; 2],
+}
+
+/// Push a dump record if `reserve` slots stay free after it. Returns whether it was pushed.
+fn push_dump(out: &mut Vec<Reply>, record: Reply, reserve: usize) -> bool {
+    let room = out.len() + reserve < out.capacity();
+    if room {
+        out.push(record);
+    }
+    room
 }
 
 impl NodeTree {
@@ -108,7 +144,7 @@ impl NodeTree {
             parent: None,
             prev: None,
             next: None,
-            paused: false,
+            calc: Calc::Run,
             kind: NodeKind::Group {
                 head: None,
                 tail: None,
@@ -123,6 +159,7 @@ impl NodeTree {
             root_id,
             root_index,
             synth_count: 0,
+            dump_tabs: [0; 2],
         }
     }
 
@@ -164,7 +201,7 @@ impl NodeTree {
             parent: None,
             prev: None,
             next: None,
-            paused: false,
+            calc: Calc::First,
             kind: NodeKind::Synth(graph),
         });
         self.id_map.insert(id, idx);
@@ -193,7 +230,7 @@ impl NodeTree {
             parent: None,
             prev: None,
             next: None,
-            paused: false,
+            calc: Calc::Run,
             kind: NodeKind::Group {
                 head: None,
                 tail: None,
@@ -215,7 +252,7 @@ impl NodeTree {
         id: i32,
         graph: Graph,
         target: i32,
-        sink: &mut Vec<FreedNode>,
+        sink: &mut Vec<NodeChange>,
     ) -> Result<(), Graph> {
         if self.id_map.contains_key(&id) {
             return Err(graph);
@@ -228,7 +265,7 @@ impl NodeTree {
             parent: None,
             prev: None,
             next: None,
-            paused: false,
+            calc: Calc::First,
             kind: NodeKind::Synth(graph),
         });
         self.id_map.insert(id, idx);
@@ -241,7 +278,7 @@ impl NodeTree {
     /// takes `target`'s slot, and `target` (with its subtree) is freed into `sink`. Returns `false`
     /// if a live node already holds `id`, `target` is unknown, is the root, or the tree is full (in
     /// which case nothing is freed - the duplicate check precedes the vacate).
-    pub fn replace_with_group(&mut self, id: i32, target: i32, sink: &mut Vec<FreedNode>) -> bool {
+    pub fn replace_with_group(&mut self, id: i32, target: i32, sink: &mut Vec<NodeChange>) -> bool {
         if self.id_map.contains_key(&id) {
             return false;
         }
@@ -253,7 +290,7 @@ impl NodeTree {
             parent: None,
             prev: None,
             next: None,
-            paused: false,
+            calc: Calc::Run,
             kind: NodeKind::Group {
                 head: None,
                 tail: None,
@@ -274,7 +311,7 @@ impl NodeTree {
     fn vacate_for_replace(
         &mut self,
         target: i32,
-        sink: &mut Vec<FreedNode>,
+        sink: &mut Vec<NodeChange>,
     ) -> Option<(u32, u32, Option<u32>, Option<u32>)> {
         let target_idx = match self.id_map.get(&target) {
             Some(&i) if i != self.root_index => i,
@@ -324,7 +361,7 @@ impl NodeTree {
     /// Every removed node is pushed to `sink` (its id, and its boxed synth if it was one) for the
     /// caller to drop and notify off the audio thread. The root is never freed. Returns whether the
     /// node existed.
-    pub fn free_node(&mut self, id: i32, sink: &mut Vec<FreedNode>) -> bool {
+    pub fn free_node(&mut self, id: i32, sink: &mut Vec<NodeChange>) -> bool {
         if id == self.root_id {
             return false;
         }
@@ -338,7 +375,7 @@ impl NodeTree {
 
     /// Free every node in group `id` (deeply), leaving the group itself empty (scsynth's
     /// `/g_freeAll`). Returns whether the group existed.
-    pub fn free_all(&mut self, id: i32, sink: &mut Vec<FreedNode>) -> bool {
+    pub fn free_all(&mut self, id: i32, sink: &mut Vec<NodeChange>) -> bool {
         let group_idx = match self.id_map.get(&id) {
             Some(&i) if self.is_group(i) => i,
             _ => return false,
@@ -349,7 +386,7 @@ impl NodeTree {
 
     /// Free every *synth* in group `id` and its subgroups, leaving the group structure intact
     /// (scsynth's `/g_deepFree`). Returns whether the group existed.
-    pub fn deep_free(&mut self, id: i32, sink: &mut Vec<FreedNode>) -> bool {
+    pub fn deep_free(&mut self, id: i32, sink: &mut Vec<NodeChange>) -> bool {
         let group_idx = match self.id_map.get(&id) {
             Some(&i) if self.is_group(i) => i,
             _ => return false,
@@ -439,87 +476,171 @@ impl NodeTree {
         }
     }
 
-    /// Process the whole tree for one block, walking groups head-to-tail. Paused nodes are skipped.
-    /// Any node whose synth requested a done action is recorded in `done` as `(slot index, action)`
-    /// for the caller to apply after the walk.
-    pub(crate) fn process(&mut self, block: &mut Block<'_>, done: &mut Vec<(u32, DoneAction)>) {
-        let root = self.root_index;
-        self.process_group(root, block, done);
+    /// Run the tree for one block from the root group's calc function (scsynth's `World_Run`). Freed
+    /// nodes, and the nodes done actions and `Pause` units pause or resume, stream into `changes` in
+    /// notification order.
+    pub(crate) fn process(&mut self, block: &mut Block<'_>, changes: &mut Vec<NodeChange>) {
+        self.node_calc(self.root_index, block, changes);
     }
 
-    fn process_group(
-        &mut self,
-        group_idx: u32,
-        block: &mut Block<'_>,
-        done: &mut Vec<(u32, DoneAction)>,
-    ) {
-        let mut cur = match &self.slots[group_idx as usize] {
-            Slot::Node(Node {
-                kind: NodeKind::Group { head, .. },
-                ..
-            }) => *head,
-            _ => None,
+    /// Call the calc function of the node at `idx`. A group calcs its children head to tail, each
+    /// one's successor read before it runs (scsynth's `Group_Calc`).
+    fn node_calc(&mut self, idx: u32, block: &mut Block<'_>, changes: &mut Vec<NodeChange>) {
+        let Slot::Node(node) = &self.slots[idx as usize] else {
+            return;
         };
-        while let Some(idx) = cur {
-            let next = match &self.slots[idx as usize] {
-                Slot::Node(node) => node.next,
-                Slot::Free => None,
-            };
-            if self.is_group(idx) {
-                self.process_group(idx, block, done);
-            } else {
-                let active = matches!(&self.slots[idx as usize], Slot::Node(node) if !node.paused);
-                if active
-                    && let Slot::Node(Node {
-                        id,
-                        kind: NodeKind::Synth(synth),
-                        ..
-                    }) = &mut self.slots[idx as usize]
-                {
-                    let action = synth.process(block, *id);
-                    if action != DoneAction::Nothing {
-                        done.push((idx, action));
-                    }
+        match (node.calc, &node.kind) {
+            (Calc::Null, _) => {}
+            // `Node_Delete` leaves the root group (id 0) as it is, calc function included.
+            (Calc::Delete, _) => {
+                if idx != self.root_index {
+                    self.free_at(idx, changes);
                 }
             }
-            cur = next;
-        }
-    }
-
-    /// Free the synth at slot `idx`, returning its position (captured while still linked, the `/n_end`
-    /// payload) and graph for the caller to `dealloc` (the leaf step of
-    /// [`deep_free_group`](Self::deep_free_group)). No-op for groups or empty slots.
-    fn free_by_index(&mut self, idx: u32) -> Option<(NodeNotify, Graph)> {
-        let info = match &self.slots[idx as usize] {
-            Slot::Node(Node {
-                kind: NodeKind::Synth(_),
-                ..
-            }) => self.node_info_at(idx),
-            _ => return None,
-        };
-        self.unlink(idx);
-        self.id_map.remove(&info.node);
-        let slot = core::mem::replace(&mut self.slots[idx as usize], Slot::Free);
-        self.free.push(idx);
-        // The early guard above means the removed slot was a synth, so always one fewer.
-        self.synth_count = self.synth_count.saturating_sub(1);
-        match slot {
-            Slot::Node(Node {
-                kind: NodeKind::Synth(graph),
-                ..
-            }) => Some((info, graph)),
-            _ => None,
-        }
-    }
-
-    /// Pause the node at slot `idx`. Returns its client id if found.
-    pub fn pause_by_index(&mut self, idx: u32) -> Option<i32> {
-        match &mut self.slots[idx as usize] {
-            Slot::Node(node) => {
-                node.paused = true;
-                Some(node.id)
+            // `Group_CalcDumpTree` and `Group_CalcDumpTreeAndControls`.
+            (Calc::DumpTree(flag), NodeKind::Group { .. }) => {
+                self.dump_group(idx, flag, block, changes);
+                self.set_calc(idx, Calc::Run);
             }
-            Slot::Free => None,
+            (calc, NodeKind::Group { head, .. }) => {
+                let mut cur = *head;
+                while let Some(child) = cur {
+                    cur = self.node_next(child);
+                    self.node_calc(child, block, changes);
+                }
+                // `Group_CalcTrace` ends by installing `Group_Calc`, over any end or pause of the
+                // group its children requested.
+                if calc == Calc::Trace {
+                    self.set_calc(idx, Calc::Run);
+                }
+            }
+            (calc, NodeKind::Synth(_)) => self.graph_calc(idx, calc, block, changes),
+        }
+    }
+
+    /// scsynth's `Group_DumpNodeTree` (`flag` false) or `Group_DumpNodeTreeAndControls`: print each
+    /// child, ask a running child group to dump the same way, then call the child's calc. Each
+    /// function keeps its own static indent, which prints the header and footer at zero.
+    fn dump_group(
+        &mut self,
+        idx: u32,
+        flag: bool,
+        block: &mut Block<'_>,
+        changes: &mut Vec<NodeChange>,
+    ) {
+        let tabs = flag as usize;
+        let group = self.node_id(idx);
+        if self.dump_tabs[tabs] == 0 {
+            push_dump(block.tree_dump, Reply::DumpHeader { group }, 0);
+        }
+        self.dump_tabs[tabs] += 1;
+        let mut cur = self.group_links(idx).0;
+        while let Some(child) = cur {
+            cur = self.node_next(child);
+            self.dump_row(child, flag, self.dump_tabs[tabs], block);
+            if let Some(node) = self.node_mut(child)
+                && node.calc == Calc::Run
+                && matches!(node.kind, NodeKind::Group { .. })
+            {
+                node.calc = Calc::DumpTree(flag);
+            }
+            self.node_calc(child, block, changes);
+        }
+        self.dump_tabs[tabs] -= 1;
+        if self.dump_tabs[tabs] == 0 {
+            push_dump(block.tree_dump, Reply::DumpFooter { group }, 0);
+        }
+    }
+
+    /// One dumped child: its row, then its controls if `flag` and it is a synth.
+    fn dump_row(&self, idx: u32, flag: bool, depth: u32, block: &mut Block<'_>) {
+        let graph = self.synth_ref(idx);
+        let controls = match (flag, graph) {
+            (false, _) => -1,
+            (true, graph) => graph.map_or(0, |g| g.num_params() as i32),
+        };
+        let row = Reply::DumpRow {
+            node: self.node_id(idx),
+            depth,
+            def: graph.map_or(-1, |g| g.def_id() as i32),
+            controls,
+        };
+        // Leave room for the footers of both dump functions.
+        if !push_dump(block.tree_dump, row, 2) {
+            return;
+        }
+        for index in 0..controls.max(0) as usize {
+            let graph = graph.expect("only a synth has controls");
+            let control = Reply::DumpControl {
+                value: graph.control_value(block.pool, index).unwrap_or(0.0),
+                map: graph.control_map(block.pool, index),
+            };
+            push_dump(block.tree_dump, control, 2);
+        }
+    }
+
+    /// Schedule the dump only while the group is running its ordinary calc.
+    pub(crate) fn dump_tree(&mut self, id: i32, flag: bool) {
+        if let Some(&idx) = self.id_map.get(&id)
+            && self.is_group(idx)
+            && let Some(node) = self.node_mut(idx)
+            && node.calc == Calc::Run
+        {
+            node.calc = Calc::DumpTree(flag);
+        }
+    }
+
+    /// Run the synth at `idx` for one block from its calc function, then apply the node ops its units
+    /// emitted in unit order, around the calc function change scsynth makes (SC_Graph.cpp:668-700,
+    /// 760-796): `Graph_FirstCalc` and `Graph_NullFirstCalc` set it once every constructor has run,
+    /// `Graph_CalcTrace` once the block is done.
+    fn graph_calc(
+        &mut self,
+        idx: u32,
+        calc: Calc,
+        block: &mut Block<'_>,
+        changes: &mut Vec<NodeChange>,
+    ) {
+        block.running_synths = self.synth_count;
+        block.prev_group_synths = self.group_synths(self.node_prev(idx));
+        block.next_group_synths = self.group_synths(self.node_next(idx));
+        let Slot::Node(Node {
+            id,
+            kind: NodeKind::Synth(graph),
+            ..
+        }) = &mut self.slots[idx as usize]
+        else {
+            return;
+        };
+        // A synth paused twice before its first block reaches `Run` unconstructed, and scsynth then
+        // calls calc functions its units never set (undefined behaviour). `Graph::process`
+        // constructs them first.
+        let ctor_ops = graph.process(block, *id, calc != Calc::NullFirst, calc == Calc::Trace);
+        for i in 0..ctor_ops {
+            self.node_op(idx, block.node_ops[i], changes);
+        }
+        match calc {
+            Calc::First => self.set_calc(idx, Calc::Run),
+            Calc::NullFirst => self.set_calc(idx, Calc::Null),
+            _ => {}
+        }
+        for i in ctor_ops..block.node_ops.len() {
+            self.node_op(idx, block.node_ops[i], changes);
+        }
+        if calc == Calc::Trace {
+            self.set_calc(idx, Calc::Run);
+        }
+        block.node_ops.clear();
+    }
+
+    /// Apply a node op a unit of the synth at `idx` emitted: its done action, or a `Free`/`Pause` of
+    /// the node with the op's id, if there is one (scsynth's `SC_GetNode`).
+    fn node_op(&mut self, idx: u32, op: NodeOp, changes: &mut Vec<NodeChange>) {
+        let target = self.id_map.get(&op.node).copied();
+        match op.kind {
+            NodeOpKind::Done(action) => self.done_action(idx, action, changes),
+            NodeOpKind::Free => self.end(target),
+            NodeOpKind::Run(run) => self.node_set_run(target, run, changes),
         }
     }
 
@@ -528,7 +649,7 @@ impl NodeTree {
     /// repaired *afterwards*, mirroring scsynth's `Node_Dtor` (state message, *then* `Node_Remove`):
     /// the freed node's own `/n_end` reports its real position because it is still linked when its
     /// position is captured.
-    fn free_at(&mut self, idx: u32, sink: &mut Vec<FreedNode>) {
+    fn free_at(&mut self, idx: u32, sink: &mut Vec<NodeChange>) {
         let parent = self.node_parent(idx);
         let prev = self.node_prev(idx);
         let next = self.node_next(idx);
@@ -537,155 +658,137 @@ impl NodeTree {
     }
 
     /// Free every node in the group at slot `group_idx` (deeply), leaving the group itself empty.
-    fn free_all_at(&mut self, group_idx: u32, sink: &mut Vec<FreedNode>) {
+    fn free_all_at(&mut self, group_idx: u32, sink: &mut Vec<NodeChange>) {
         let mut cur = self.group_links(group_idx).0;
         while let Some(child) = cur {
             let next = self.node_next(child);
+            if let Some(node) = self.node_mut(child) {
+                // Group_DeleteAll detaches each child before Node_Delete.
+                node.parent = None;
+                node.prev = None;
+                node.next = None;
+            }
             self.destroy(child, sink);
             cur = next;
         }
         self.set_group_links(group_idx, None, None);
     }
 
-    /// Apply the done action a unit requested for the synth at slot `idx` (collected during the tree
-    /// walk). Freed nodes stream into `freed` for the caller to `dealloc` and notify off the audio
-    /// thread; paused node ids collect in `paused` for the caller to notify. No-op if `idx` is no
-    /// longer a live synth - an earlier done action this block may already have freed it as a
-    /// neighbour. The neighbour/parent links are resolved before any free, since freeing relinks the
-    /// tree; `unlink` keeps the relinking allocation-free, so the chain variants need no scratch.
-    pub(crate) fn apply_done_action(
-        &mut self,
-        idx: u32,
-        action: DoneAction,
-        freed: &mut Vec<FreedNode>,
-        paused: &mut Vec<NodeNotify>,
-    ) {
+    /// Apply done action `action` of a unit of the synth at `idx` - scsynth's `Unit_DoneAction`
+    /// (SC_Node.cpp:377-480). `Node_End` marks a node for the walk to delete; `Group_DeleteAll` and
+    /// `Group_DeepFreeGraphs` free a neighbouring group's nodes at once.
+    fn done_action(&mut self, idx: u32, action: DoneAction, changes: &mut Vec<NodeChange>) {
+        let prev = self.node_prev(idx);
+        let next = self.node_next(idx);
         if !matches!(
-            &self.slots[idx as usize],
-            Slot::Node(Node {
-                kind: NodeKind::Synth(_),
-                ..
-            })
+            action,
+            DoneAction::Nothing
+                | DoneAction::PauseSelf
+                | DoneAction::FreeAllInGroup
+                | DoneAction::FreeGroup
         ) {
-            return;
+            self.set_calc(idx, Calc::Delete);
         }
         match action {
-            DoneAction::Nothing => {}
-            DoneAction::PauseSelf => {
-                if self.pause_by_index(idx).is_some() {
-                    paused.push(self.node_info_at(idx));
-                }
-            }
-            DoneAction::FreeSelf => self.free_at(idx, freed),
-            DoneAction::FreeSelfAndPrev => {
-                if let Some(p) = self.node_prev(idx) {
-                    self.free_at(p, freed);
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfAndNext => {
-                if let Some(n) = self.node_next(idx) {
-                    self.free_at(n, freed);
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfAndFreeAllPrev => {
-                if let Some(p) = self.node_prev(idx) {
-                    if self.is_group(p) {
-                        self.free_all_at(p, freed);
-                    } else {
-                        self.free_at(p, freed);
-                    }
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfAndFreeAllNext => {
-                if let Some(n) = self.node_next(idx) {
-                    if self.is_group(n) {
-                        self.free_all_at(n, freed);
-                    } else {
-                        self.free_at(n, freed);
-                    }
-                }
-                self.free_at(idx, freed);
-            }
-            // Repeatedly free the immediate predecessor: each `free_at` relinks `idx` to the
-            // next-earlier sibling, so the loop walks to the group head, then frees self.
-            DoneAction::FreeSelfToHead => {
-                while let Some(p) = self.node_prev(idx) {
-                    self.free_at(p, freed);
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfToTail => {
-                while let Some(n) = self.node_next(idx) {
-                    self.free_at(n, freed);
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfPausePrev => {
-                if let Some(p) = self.node_prev(idx)
-                    && self.pause_by_index(p).is_some()
-                {
-                    paused.push(self.node_info_at(p));
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfPauseNext => {
-                if let Some(n) = self.node_next(idx)
-                    && self.pause_by_index(n).is_some()
-                {
-                    paused.push(self.node_info_at(n));
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfAndDeepFreePrev => {
-                if let Some(p) = self.node_prev(idx) {
-                    if self.is_group(p) {
-                        self.deep_free_group(p, freed);
-                    } else {
-                        self.free_at(p, freed);
-                    }
-                }
-                self.free_at(idx, freed);
-            }
-            DoneAction::FreeSelfAndDeepFreeNext => {
-                if let Some(n) = self.node_next(idx) {
-                    if self.is_group(n) {
-                        self.deep_free_group(n, freed);
-                    } else {
-                        self.free_at(n, freed);
-                    }
-                }
-                self.free_at(idx, freed);
-            }
-            // Empty the enclosing group, which frees self along with every sibling.
+            DoneAction::Nothing | DoneAction::FreeSelf => {}
+            DoneAction::PauseSelf => self.node_set_run(Some(idx), false, changes),
+            DoneAction::FreeSelfAndPrev => self.end(prev),
+            DoneAction::FreeSelfAndNext => self.end(next),
+            DoneAction::FreeSelfAndFreeAllPrev => self.free_group_or_end(prev, false, changes),
+            DoneAction::FreeSelfAndFreeAllNext => self.free_group_or_end(next, false, changes),
+            DoneAction::FreeSelfToHead => self.end_from(prev, false),
+            DoneAction::FreeSelfToTail => self.end_from(next, true),
+            DoneAction::FreeSelfPausePrev => self.node_set_run(prev, false, changes),
+            DoneAction::FreeSelfPauseNext => self.node_set_run(next, false, changes),
+            DoneAction::FreeSelfAndDeepFreePrev => self.free_group_or_end(prev, true, changes),
+            DoneAction::FreeSelfAndDeepFreeNext => self.free_group_or_end(next, true, changes),
             DoneAction::FreeAllInGroup => {
-                if let Some(parent) = self.node_parent(idx) {
-                    self.free_all_at(parent, freed);
-                }
+                let head = self.node_parent(idx).and_then(|g| self.group_links(g).0);
+                self.end_from(head, true);
             }
-            // Free the enclosing group and its whole subtree (self included). The root is unfreeable.
-            DoneAction::FreeGroup => {
-                if let Some(parent) = self.node_parent(idx)
-                    && parent != self.root_index
-                {
-                    self.free_at(parent, freed);
-                }
-            }
+            DoneAction::FreeGroup => self.end(self.node_parent(idx)),
+            DoneAction::FreeSelfResumeNext => self.node_set_run(next, true, changes),
         }
     }
 
-    /// Set node `id`'s run state (pausing when `run` is false). Returns the id only if it changed.
+    /// `Group_DeleteAll` of `node`, or `Group_DeepFreeGraphs` if `deep`, if it is a group, else
+    /// `Node_End`.
+    fn free_group_or_end(&mut self, node: Option<u32>, deep: bool, changes: &mut Vec<NodeChange>) {
+        match node {
+            Some(group) if self.is_group(group) && deep => self.deep_free_group(group, changes),
+            Some(group) if self.is_group(group) => self.free_all_at(group, changes),
+            _ => self.end(node),
+        }
+    }
+
+    /// `Node_End` of `node` and of every sibling after it (`forward`) or before it.
+    fn end_from(&mut self, mut cur: Option<u32>, forward: bool) {
+        while let Some(node) = cur {
+            cur = match forward {
+                true => self.node_next(node),
+                false => self.node_prev(node),
+            };
+            self.end(Some(node));
+        }
+    }
+
+    /// scsynth's `Node_End`, if there is a node: the walk deletes it when it next reaches it.
+    fn end(&mut self, idx: Option<u32>) {
+        if let Some(idx) = idx {
+            self.set_calc(idx, Calc::Delete);
+        }
+    }
+
+    fn set_calc(&mut self, idx: u32, calc: Calc) {
+        if let Some(node) = self.node_mut(idx) {
+            node.calc = calc;
+        }
+    }
+
+    /// Mark node `id` for a one-block `/n_trace`, if it is running (scsynth's `Graph_Trace` and
+    /// `Group_Trace`).
+    pub(crate) fn trace(&mut self, id: i32) {
+        if let Some(&idx) = self.id_map.get(&id)
+            && let Some(node) = self.node_mut(idx)
+            && node.calc == Calc::Run
+        {
+            node.calc = Calc::Trace;
+        }
+    }
+
+    /// scsynth's `Node_SetRun`, if there is a node, queueing the `/n_on` or `/n_off` it sends.
+    /// Notifications past the tree's capacity are dropped, so `changes` never grows.
+    fn node_set_run(&mut self, idx: Option<u32>, run: bool, changes: &mut Vec<NodeChange>) {
+        if let Some(idx) = idx
+            && self.set_run_at(idx, run)
+            && changes.len() < self.slots.len()
+        {
+            changes.push(NodeChange::Run(run, self.node_info_at(idx)));
+        }
+    }
+
+    /// scsynth's `Node_SetRun` (SC_Node.cpp:262-283): returns whether it changed the node's calc
+    /// function, and so sends `/n_on` or `/n_off`. Resuming only undoes `Node_NullCalc`, so a synth
+    /// paused before its first block stays paused, and a deleted node stays deleted; pausing undoes
+    /// `Node_Delete`.
+    fn set_run_at(&mut self, idx: u32, run: bool) -> bool {
+        let Some(node) = self.node_mut(idx) else {
+            return false;
+        };
+        node.calc = match (run, node.calc) {
+            (true, Calc::Null) => Calc::Run,
+            (true, _) | (false, Calc::Null) => return false,
+            (false, Calc::First) => Calc::NullFirst,
+            (false, _) => Calc::Null,
+        };
+        true
+    }
+
+    /// Set node `id`'s run state (pausing when `run` is false), as scsynth's `Node_SetRun` does.
+    /// Returns the id if that sends `/n_on` or `/n_off`.
     pub fn set_run(&mut self, id: i32, run: bool) -> Option<i32> {
         let idx = *self.id_map.get(&id)?;
-        match &mut self.slots[idx as usize] {
-            Slot::Node(node) if node.paused == run => {
-                node.paused = !run;
-                Some(id)
-            }
-            _ => None,
-        }
+        self.set_run_at(idx, run).then_some(id)
     }
 
     /// Resolve a `target`/`action` to a concrete [`Placement`], or `None` if it is invalid (a
@@ -787,26 +890,11 @@ impl NodeTree {
         }
     }
 
-    /// Recursively remove `idx` and its whole subtree, pushing each removed node to `sink`. The
-    /// caller must have already unlinked `idx` from its parent.
-    fn destroy(&mut self, idx: u32, sink: &mut Vec<FreedNode>) {
-        let head = match &self.slots[idx as usize] {
-            Slot::Node(Node {
-                kind: NodeKind::Group { head, .. },
-                ..
-            }) => *head,
-            Slot::Node(_) => None,
-            Slot::Free => return,
-        };
-        let mut cur = head;
-        while let Some(child) = cur {
-            let next = self.node_next(child);
-            self.destroy(child, sink);
-            cur = next;
+    /// Delete descendants first, then emit this node's end notification before removing its slot.
+    fn destroy(&mut self, idx: u32, sink: &mut Vec<NodeChange>) {
+        if self.is_group(idx) {
+            self.free_all_at(idx, sink);
         }
-        // Capture the position now, after the children are gone (so a group reports head/tail `-1`)
-        // but before this node leaves the slot - its own parent/sibling links are still intact, the
-        // `/n_end` payload scsynth sends from `Node_Dtor` before `Node_Remove`.
         let info = match &self.slots[idx as usize] {
             Slot::Node(_) => self.node_info_at(idx),
             Slot::Free => return,
@@ -824,18 +912,20 @@ impl NodeTree {
         if synth.is_some() {
             self.synth_count = self.synth_count.saturating_sub(1);
         }
-        sink.push((info, synth));
+        sink.push(NodeChange::End(info, synth));
     }
 
     /// Free every synth in `group_idx` and its subgroups, keeping the groups.
-    fn deep_free_group(&mut self, group_idx: u32, sink: &mut Vec<FreedNode>) {
+    fn deep_free_group(&mut self, group_idx: u32, sink: &mut Vec<NodeChange>) {
         let mut cur = self.group_links(group_idx).0;
         while let Some(child) = cur {
             let next = self.node_next(child);
             if self.is_group(child) {
                 self.deep_free_group(child, sink);
-            } else if let Some((info, synth)) = self.free_by_index(child) {
-                sink.push((info, Some(synth)));
+            } else {
+                // Group_DeepFreeGraphs calls Node_Remove before Node_Delete.
+                self.unlink(child);
+                self.destroy(child, sink);
             }
             cur = next;
         }
@@ -907,6 +997,23 @@ impl NodeTree {
     }
 
     /// Direct child count of the group at slot `idx` (head -> next chain).
+    /// The synths in `node`'s subtree if it is a group, else `0`.
+    fn group_synths(&self, node: Option<u32>) -> usize {
+        let Some(group) = node.filter(|&n| self.is_group(n)) else {
+            return 0;
+        };
+        let mut count = 0;
+        let mut cur = self.group_links(group).0;
+        while let Some(child) = cur {
+            count += match self.is_group(child) {
+                true => self.group_synths(Some(child)),
+                false => 1,
+            };
+            cur = self.node_next(child);
+        }
+        count
+    }
+
     fn count_children(&self, idx: u32) -> i32 {
         let mut cur = self.group_links(idx).0;
         let mut n = 0;
@@ -923,41 +1030,45 @@ impl NodeTree {
         if out.len() >= out.capacity() {
             return;
         }
+        let row = out.len();
+        self.emit_tree_node(idx, flag, pool, out);
         if self.is_group(idx) {
-            out.push(Reply::QueryTreeNode {
-                node: self.node_id(idx),
-                num_children: self.count_children(idx),
-            });
+            if let Reply::QueryTreeNode { num_children, .. } = &mut out[row] {
+                *num_children = self.count_children(idx);
+            }
             let mut cur = self.group_links(idx).0;
             while let Some(child) = cur {
-                let next = self.node_next(child);
+                cur = self.node_next(child);
                 self.emit_subtree(child, flag, pool, out);
-                cur = next;
             }
-        } else {
-            out.push(Reply::QueryTreeNode {
-                node: self.node_id(idx),
-                num_children: -1,
+        }
+    }
+
+    fn emit_tree_node(&self, idx: u32, flag: bool, pool: &Pool, out: &mut Vec<Reply>) {
+        if out.len() >= out.capacity() {
+            return;
+        }
+        let graph = self.synth_ref(idx);
+        out.push(Reply::QueryTreeNode {
+            node: self.node_id(idx),
+            num_children: if graph.is_some() { -1 } else { 0 },
+        });
+        if let Some(graph) = graph {
+            if out.len() >= out.capacity() {
+                return;
+            }
+            let nparams = if flag { graph.num_params() } else { 0 };
+            out.push(Reply::QueryTreeSynth {
+                num_controls: nparams as i32,
             });
-            if let Some(graph) = self.synth_ref(idx) {
-                let nparams = graph.num_params();
+            for p in 0..nparams {
                 if out.len() >= out.capacity() {
                     return;
                 }
-                out.push(Reply::QueryTreeSynth {
-                    num_controls: if flag { nparams as i32 } else { 0 },
+                out.push(Reply::QueryTreeControl {
+                    index: p as i32,
+                    value: graph.control_value(pool, p).unwrap_or(0.0),
                 });
-                if flag {
-                    for p in 0..nparams {
-                        if out.len() >= out.capacity() {
-                            return;
-                        }
-                        out.push(Reply::QueryTreeControl {
-                            index: p as i32,
-                            value: graph.control_value(pool, p).unwrap_or(0.0),
-                        });
-                    }
-                }
             }
         }
     }

@@ -71,7 +71,6 @@
 extern crate alloc;
 
 pub mod args;
-mod bgen;
 pub mod encode;
 pub mod score;
 
@@ -98,7 +97,6 @@ use plyphon_buffers::{
     BufFuture, BufferData, BufferSink, BufferSinkStream, BufferSource, BufferStream, DefSource,
     LoadError, ReadRegion, StreamDrainer, StreamFeeder, StreamInfo,
 };
-use plyphon_dsp::buffer::Buffer;
 use rosc::{OscMessage, OscPacket, OscTime, OscType};
 use thiserror::Error;
 
@@ -486,7 +484,6 @@ enum PendingQuery {
     /// stream, resolving def/control names control-side, then emit `/g_queryTree.reply` or feed the
     /// text sink.
     Tree {
-        dump: bool,
         flag: bool,
         last_node: i32,
         last_def: Option<String>,
@@ -620,6 +617,11 @@ pub struct OscDispatcher {
     /// a `TraceHeader` and its `TraceEnd`); outside the FIFO getter queue since trace records are
     /// node-tagged and self-delimited.
     trace_accum: Option<TraceAccum>,
+    /// `/g_dumpTree` text not yet handed to the dump sink, how many of its trees are open, and the
+    /// def name and next control index of the row whose controls are arriving.
+    dump_text: String,
+    dump_open: u32,
+    dump_controls: Option<(String, usize, i32)>,
 }
 
 /// A `/n_trace` dump being reassembled: the traced node and the flat `[index, nin, nout, values…]`
@@ -658,6 +660,9 @@ impl OscDispatcher {
             dump_sink: None,
             trace_sink: None,
             trace_accum: None,
+            dump_text: String::new(),
+            dump_open: 0,
+            dump_controls: None,
         }
     }
 
@@ -686,6 +691,9 @@ impl OscDispatcher {
         if self.handle_trace_reply(controller, &reply) {
             return;
         }
+        if self.dump_record(controller, &reply) {
+            return;
+        }
         let Some((target, mut pending)) = self.pending_queries.pop_front() else {
             return; // a stray reply with nothing outstanding (e.g. after a reset); ignore.
         };
@@ -695,6 +703,75 @@ impl OscDispatcher {
         if !self.apply_reply(controller, &mut pending, reply) {
             self.pending_queries.push_front((target, pending));
         }
+    }
+
+    /// Print a `/g_dumpTree` record as scsynth's dump functions do (SC_Group.cpp:92-186), handing
+    /// the text to the dump sink once every tree it opened is closed. Returns `false` for any other
+    /// reply.
+    fn dump_record(&mut self, controller: &Controller, reply: &Reply) -> bool {
+        let text = &mut self.dump_text;
+        match *reply {
+            Reply::DumpHeader { group } => {
+                self.dump_open += 1;
+                text.push_str(&alloc::format!("NODE TREE Group {group}\n"));
+            }
+            Reply::DumpRow {
+                node,
+                depth,
+                def,
+                controls,
+            } => {
+                let name = match def {
+                    -1 => Some("group"),
+                    def => (self.node_defs.get(&node).map(String::as_str))
+                        .or_else(|| controller.def_name(def as u32)),
+                };
+                let name = String::from(name.unwrap_or("?"));
+                let indent = "   ".repeat(depth as usize);
+                text.push_str(&alloc::format!("{indent}{node} {name}"));
+                self.dump_controls = None;
+                match controls {
+                    1.. => {
+                        text.push_str(&alloc::format!("\n {indent}"));
+                        self.dump_controls = Some((name, 0, controls));
+                    }
+                    _ => text.push('\n'),
+                }
+            }
+            Reply::DumpControl { value, map } => {
+                let Some((def, index, left)) = &mut self.dump_controls else {
+                    return true;
+                };
+                let label = controller.synthdef(def).and_then(|d| d.params.get(*index));
+                match label {
+                    Some(param) => text.push_str(&alloc::format!(" {}: ", param.name)),
+                    None => text.push(' '),
+                }
+                match map {
+                    Some((bus, true)) => text.push_str(&alloc::format!("a{bus}")),
+                    Some((bus, false)) => text.push_str(&alloc::format!("c{bus}")),
+                    None => text.push_str(&format_g14(f64::from(value))),
+                }
+                *index += 1;
+                *left -= 1;
+                if *left == 0 {
+                    text.push('\n');
+                    self.dump_controls = None;
+                }
+            }
+            Reply::DumpFooter { group } => {
+                text.push_str(&alloc::format!("END NODE TREE Group {group}\n"));
+                self.dump_open = self.dump_open.saturating_sub(1);
+                if self.dump_open == 0 {
+                    let text = core::mem::take(&mut self.dump_text);
+                    if let Some(sink) = self.dump_sink.as_mut() {
+                        sink(&text);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Reassemble a `/n_trace` dump record. Returns `true` if `reply` was a `Trace*` variant (consumed
@@ -1869,16 +1946,19 @@ impl OscDispatcher {
         )?;
         let flag = matches!(args.get(1), Some(OscType::Int(f)) if *f != 0);
         if dump {
-            controller
-                .dump_tree(group, flag)
-                .map_err(|_| OscError::QueueFull)?;
-        } else {
-            controller
-                .query_tree(group, flag)
-                .map_err(|_| OscError::QueueFull)?;
+            // scsynth's `meth_g_dumpTree` reads `(group, flag)` pairs until the message ends.
+            for pair in args.chunks(2) {
+                let flag = matches!(pair.get(1), Some(OscType::Int(f)) if *f != 0);
+                controller
+                    .dump_tree(int_arg(&pair[0])?, flag)
+                    .map_err(|_| OscError::QueueFull)?;
+            }
+            return Ok(());
         }
+        controller
+            .query_tree(group, flag)
+            .map_err(|_| OscError::QueueFull)?;
         self.push_query(PendingQuery::Tree {
-            dump,
             flag,
             last_node: -1,
             last_def: None,
@@ -2050,13 +2130,12 @@ impl OscDispatcher {
                 _ => false,
             },
             PendingQuery::Tree {
-                dump,
                 flag,
                 last_node,
                 last_def,
                 args,
             } => match reply {
-                Reply::QueryTreeHeader { flag: f } | Reply::DumpTreeHeader { flag: f } => {
+                Reply::QueryTreeHeader { flag: f } => {
                     args.clear();
                     args.push(OscType::Int(f));
                     false
@@ -2092,14 +2171,7 @@ impl OscDispatcher {
                     false
                 }
                 Reply::QueryTreeEnd => {
-                    if *dump {
-                        let text = format_tree(args);
-                        if let Some(sink) = self.dump_sink.as_mut() {
-                            sink(&text);
-                        }
-                    } else {
-                        self.reply_msg("/g_queryTree.reply", core::mem::take(args));
-                    }
+                    self.reply_msg("/g_queryTree.reply", core::mem::take(args));
                     true
                 }
                 _ => false,
@@ -2429,111 +2501,78 @@ impl OscDispatcher {
         Ok(())
     }
 
-    /// `/b_gen <bufID> <genName> <flags> <args…> [completionMsg]`: fill a buffer from a generator.
-    ///
-    /// `sine1`/`sine2`/`sine3`/`cheby` are computed control-side into a fresh buffer and installed via
-    /// the `/b_alloc` swap path (so no engine round-trip, and the old buffer trashes off-thread);
-    /// `copy` reads a live source buffer, so it routes to the engine. Flags: `normalize`(1) supported;
-    /// `wavetable`(2) packs the fill into scsynth's `(a, b)` wavetable format for `Osc`/`COsc`/`VOsc`
-    /// (the buffer's frames hold `frames / 2` logical samples); `clear`(4) is implicit - the dispatcher
-    /// has no copy of the current samples, so it always generates fresh (a documented deviation from
-    /// scsynth's accumulate-when-unset). Non-mono buffers are rejected.
+    /// `/b_gen <bufID> <genName> <flags> <args…>`: fill a live buffer in command order.
     fn b_gen(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let bufnum = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("b_gen expects a bufnum"))?,
-        )?;
+        let bufnum = args.first().map_or(0, b_gen_int);
         let gen_name = str_arg(
             args.get(1)
                 .ok_or(OscError::BadArguments("b_gen expects a gen name"))?,
-        )?
-        .to_string();
-        let flags = int_arg(
-            args.get(2)
-                .ok_or(OscError::BadArguments("b_gen expects flags"))?,
         )?;
-        // Gen args are everything after the flags, minus a trailing completion blob.
-        let completion = last_blob(args);
-        let gen_end = if completion.is_some() {
-            args.len() - 1
-        } else {
-            args.len()
-        };
-        let gen_args = &args[3.min(gen_end)..gen_end];
-
-        let Some(info) = self.buffers.get(&bufnum).copied() else {
-            self.fail("/b_gen", "unknown buffer");
-            return Ok(());
-        };
-
+        let gen_args = &args[2..];
+        #[cfg(feature = "fft")]
+        if gen_name == "PreparePartConv" {
+            return self.b_gen_prepare_part_conv(controller, bufnum, gen_args);
+        }
         if gen_name == "copy" {
-            return self.b_gen_copy(controller, bufnum, gen_args, completion);
+            return self.b_gen_copy(controller, bufnum, gen_args);
         }
-        if info.num_channels != 1 {
-            self.fail("/b_gen", "b_gen requires a mono buffer");
+        let Some(generator) = plyphon_dsp::bgen::BufferGenerator::from_name(gen_name) else {
+            self.fail("/b_gen", "unsupported gen");
             return Ok(());
-        }
-
-        // Wavetable mode (flag 2) packs the fill into scsynth's `(a, b)` format, so the buffer's
-        // `num_frames` floats encode `num_frames / 2` logical samples: generate that many, then pack.
-        let wavetable = flags & 2 != 0;
-        let table_len = if wavetable {
-            if !info.num_frames.is_multiple_of(2) {
-                self.fail("/b_gen", "wavetable mode needs an even frame count");
-                return Ok(());
-            }
-            info.num_frames / 2
-        } else {
-            info.num_frames
         };
 
-        let floats: Vec<f32> = gen_args.iter().map(float_arg).collect::<Result<_, _>>()?;
-        let mut samples = vec![0.0f32; table_len];
-        match gen_name.as_str() {
-            "sine1" => bgen::sine1(&mut samples, &floats),
-            "sine2" => bgen::sine2(&mut samples, &to_pairs(&floats)),
-            "sine3" => bgen::sine3(&mut samples, &to_triples(&floats)),
-            "cheby" => bgen::cheby(&mut samples, &floats),
-            _ => {
-                self.fail("/b_gen", "unsupported gen");
-                return Ok(());
-            }
-        }
-        if flags & 1 != 0 {
-            bgen::normalize(&mut samples);
-        }
-        let data = if wavetable {
-            plyphon_dsp::wavetable::to_wavetable(&samples)
-        } else {
-            samples
-        };
-        let buffer = Box::new(Buffer::from_interleaved(data, 1, info.sample_rate));
+        let flags = gen_args.first().map_or(0, b_gen_int);
+        // BufGenCmd has no completion message. A blob is a generator argument and getf reads 0.
+        let floats = gen_args
+            .iter()
+            .skip(1)
+            .map(|arg| float_arg(arg).unwrap_or(0.0))
+            .collect();
         controller
-            .buffer_set(bufnum as usize, buffer)
+            .buffer_generate(bufnum as u32 as usize, generator, flags, floats)
             .map_err(|_| OscError::QueueFull)?;
-        self.run_completion_bytes(controller, completion);
         self.done("/b_gen", bufnum);
         Ok(())
     }
 
-    /// `/b_gen <buf> "copy" <dstStart> <srcBufID> <srcStart> <numSamples>`: copy a region from a live
-    /// source buffer into the destination, on the audio thread.
+    /// `/b_gen <buf> "PreparePartConv" <srcBuf> <fftSize>` reads the live source samples.
+    #[cfg(feature = "fft")]
+    fn b_gen_prepare_part_conv(
+        &mut self,
+        controller: &mut Controller,
+        bufnum: i32,
+        args: &[OscType],
+    ) -> Result<(), OscError> {
+        let [src, fft_size] = core::array::from_fn(|i| args.get(i).map_or(0, b_gen_int));
+        controller
+            .buffer_prepare_part_conv(
+                bufnum as u32 as usize,
+                src as u32 as usize,
+                fft_size as usize,
+            )
+            .map_err(|_| OscError::QueueFull)?;
+        self.done("/b_gen", bufnum);
+        Ok(())
+    }
+
+    /// `/b_gen <buf> "copy" <dstFrame> <srcBufID> <srcFrame> <numFrames>`.
     fn b_gen_copy(
         &mut self,
         controller: &mut Controller,
         bufnum: i32,
         gen_args: &[OscType],
-        completion: Option<&[u8]>,
     ) -> Result<(), OscError> {
-        let bad = || OscError::BadArguments("b_gen copy expects dstStart, srcBuf, srcStart, count");
-        let dst_start = index_arg(gen_args.first().ok_or_else(bad)?)?;
-        let src = int_arg(gen_args.get(1).ok_or_else(bad)?)? as usize;
-        let src_start = index_arg(gen_args.get(2).ok_or_else(bad)?)?;
-        let count = index_arg(gen_args.get(3).ok_or_else(bad)?)?;
+        let [dst_start, src, src_start, count] =
+            core::array::from_fn(|i| gen_args.get(i).map_or(0, b_gen_int));
         controller
-            .buffer_copy_region(bufnum as usize, dst_start, src, src_start, count)
+            .buffer_generate_copy(
+                bufnum as u32 as usize,
+                dst_start,
+                src as u32 as usize,
+                src_start,
+                count,
+            )
             .map_err(|_| OscError::QueueFull)?;
-        self.run_completion_bytes(controller, completion);
         self.done("/b_gen", bufnum);
         Ok(())
     }
@@ -2836,7 +2875,7 @@ impl OscDispatcher {
     /// wide) into the already-allocated buffer at `load.dst_frame`. Returns `true` if the splice was
     /// queued (proceed to completion + `/done`), `false` after a failure (buffer not allocated, channel
     /// mismatch, or queue full). The buffer's dimensions are unchanged; scsynth's `framesToEnd` clamp
-    /// is handled by [`Buffer::copy_from`] on the RT side.
+    /// is handled by [`plyphon_dsp::Buffer::copy_from`] on the RT side.
     fn splice_region(
         &mut self,
         controller: &mut Controller,
@@ -3114,85 +3153,40 @@ fn add_action(code: i32) -> Result<AddAction, OscError> {
     }
 }
 
-/// Group a flat float list into `(freq, amp)` pairs for `/b_gen sine2` (a trailing odd value drops).
-fn to_pairs(floats: &[f32]) -> Vec<(f32, f32)> {
-    floats.chunks_exact(2).map(|c| (c[0], c[1])).collect()
-}
-
-/// Group a flat float list into `(freq, amp, phase)` triples for `/b_gen sine3`.
-fn to_triples(floats: &[f32]) -> Vec<(f32, f32, f32)> {
-    floats.chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect()
-}
-
-/// Format a reassembled `/g_queryTree.reply` arg list into an indented text tree for `/g_dumpTree`.
-/// The args are `[flag, then per node: id, numChildren, (defName, [numControls, (control, value)…])
-/// for a synth]`; the pre-order child counts reconstruct the nesting depth.
-fn format_tree(args: &[OscType]) -> String {
-    let int_at = |i: usize| match args.get(i) {
-        Some(OscType::Int(v)) => *v,
+/// The numeric tags `sc_msg_iter::geti` recognizes for BufGenCmd and its arguments.
+fn b_gen_int(arg: &OscType) -> i32 {
+    match *arg {
+        OscType::Int(value) => value,
+        // `(int32)OSCfloat` is cvttss2si on x86-64 scsynth: NaN and out-of-range values give INT_MIN.
+        OscType::Float(value) if (-2147483648.0..2147483648.0).contains(&value) => value as i32,
+        OscType::Float(_) => i32::MIN,
         _ => 0,
-    };
-    let flag = int_at(0) != 0;
-    let mut out = String::new();
-    let mut stack: Vec<i32> = Vec::new(); // remaining children to read at each open group level
-    let mut i = 1;
-    while i + 1 < args.len() {
-        let id = int_at(i);
-        let num_children = int_at(i + 1);
-        i += 2;
-        for _ in 0..stack.len() {
-            out.push_str("   ");
-        }
-        if num_children < 0 {
-            // A synth: its def name, and (when `flag`) its controls.
-            let name = match args.get(i) {
-                Some(OscType::String(s)) => s.clone(),
-                _ => String::from("?"),
-            };
-            i += 1;
-            out.push_str(&alloc::format!("{id} synth {name}"));
-            if flag {
-                let n = int_at(i);
-                i += 1;
-                for _ in 0..n.max(0) {
-                    let label = match args.get(i) {
-                        Some(OscType::String(s)) => s.clone(),
-                        Some(OscType::Int(v)) => alloc::format!("{v}"),
-                        _ => String::new(),
-                    };
-                    let value = match args.get(i + 1) {
-                        Some(OscType::Float(f)) => *f,
-                        _ => 0.0,
-                    };
-                    out.push_str(&alloc::format!(" {label}: {value}"));
-                    i += 2;
-                }
-            }
-            out.push('\n');
-            complete_node(&mut stack);
-        } else {
-            out.push_str(&alloc::format!("{id} group ({num_children} children)\n"));
-            if num_children > 0 {
-                stack.push(num_children); // descend; its children follow in pre-order
-            } else {
-                complete_node(&mut stack);
-            }
-        }
     }
-    out
 }
 
-/// Account a completed leaf/empty node against its ancestors: decrement the open group's remaining
-/// child count, and unwind every level that reaches zero (a completed group is itself one child).
-fn complete_node(stack: &mut Vec<i32>) {
-    while let Some(top) = stack.last_mut() {
-        *top -= 1;
-        if *top == 0 {
-            stack.pop();
-        } else {
-            break;
-        }
+/// C's `%.14g`, scsynth's format for a dumped control value.
+fn format_g14(value: f64) -> String {
+    if value == 0.0 || !value.is_finite() {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        let body = match () {
+            _ if value.is_nan() => "nan",
+            _ if value.is_infinite() => "inf",
+            _ => "0",
+        };
+        return alloc::format!("{sign}{body}");
     }
+    let trim = |s: &str| match s.contains('.') {
+        true => String::from(s.trim_end_matches('0').trim_end_matches('.')),
+        false => String::from(s),
+    };
+    let scientific = alloc::format!("{value:.13e}");
+    let (mantissa, exp) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if (-4..14).contains(&exp) {
+        return trim(&alloc::format!("{value:.*}", (13 - exp) as usize));
+    }
+    let sign = if exp < 0 { '-' } else { '+' };
+    alloc::format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
 }
 
 #[cfg(test)]

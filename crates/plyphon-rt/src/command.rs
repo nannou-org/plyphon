@@ -10,12 +10,14 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::graph::AuxSlots;
 use crate::tree::AddAction;
-use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::stream::{StreamPlayback, StreamRecording};
+use plyphon_dsp::{bgen::BufferGenerator, buffer::Buffer};
 use plyphon_unit::graphdef::GraphDef;
+use plyphon_unit::unit::NodeOp;
 
 /// A command from the `Controller` to the
 /// [`World`](crate::world::World).
@@ -27,6 +29,9 @@ pub enum Command {
         def_id: u32,
         /// The compiled def (built off the audio thread), shared via `Arc`.
         def: Arc<GraphDef>,
+        /// A larger node-op buffer for the World to swap in, when this def can emit more node ops
+        /// in one block ([`GraphDef::max_node_ops`]) than the current one holds.
+        node_ops: Option<Vec<NodeOp>>,
     },
     /// Free the resident def at `def_id`, emptying its def-table slot (scsynth's `/d_free`). The
     /// slot's `Arc<GraphDef>` is dropped here, but the Controller retains its own `Arc`, so this is a
@@ -210,7 +215,7 @@ pub enum Command {
         sample_rate: f64,
     },
     /// Copy `count` interleaved samples from buffer `src` (flat index `src_start`) into buffer `dst`
-    /// (flat index `dst_start`), overlap-safe (scsynth's `/b_gen "copy"`).
+    /// (flat index `dst_start`), overlap-safe.
     CopyBufferRegion {
         /// Destination buffer table index.
         dst: usize,
@@ -222,6 +227,40 @@ pub enum Command {
         src_start: usize,
         /// Number of samples to copy.
         count: usize,
+    },
+    /// Copy live frames with scsynth's `/b_gen "copy"` clipping rules.
+    GenerateBufferCopy {
+        /// Destination buffer table index.
+        dst: usize,
+        /// First destination frame, before clipping.
+        dst_start: i32,
+        /// Source buffer table index.
+        src: usize,
+        /// First source frame, before clipping.
+        src_start: i32,
+        /// Number of frames, or negative for all available frames.
+        count: i32,
+    },
+    /// Apply a harmonic generator to the live buffer at `index`.
+    GenerateBuffer {
+        /// Buffer table index.
+        index: usize,
+        /// Which scsynth generator to run.
+        generator: BufferGenerator,
+        /// Normalize, wavetable and clear flags.
+        flags: i32,
+        /// Partial parameters, allocated off the audio thread.
+        args: Box<[f32]>,
+    },
+    /// Write the partition spectra of buffer `src` in-place into buffer `dst`.
+    #[cfg(feature = "fft")]
+    PreparePartConv {
+        /// Destination spectral buffer.
+        dst: usize,
+        /// Source impulse response buffer.
+        src: usize,
+        /// One FFT frame, allocated by the controller and retired off the audio thread.
+        workspace: Box<Buffer>,
     },
     /// Splice `src`'s samples into the live buffer at `index`, starting at flat (interleaved) index
     /// `dst_start`, leaving the buffer's dimensions unchanged (scsynth's `/b_read` into an
@@ -312,8 +351,8 @@ pub enum Command {
         /// Include control values.
         flag: bool,
     },
-    /// `/g_dumpTree`: like [`QueryTree`](Self::QueryTree) but opened with a [`Reply::DumpTreeHeader`]
-    /// so the dispatcher routes it to a text sink instead of an OSC reply.
+    /// `/g_dumpTree`: the group's next calc prints its subtree (scsynth's `Group_DumpTree`), streamed
+    /// as [`Reply::DumpHeader`]…[`Reply::DumpFooter`] to the dispatcher's text sink.
     DumpTree {
         /// Root of the subtree to dump.
         group: i32,
@@ -363,12 +402,16 @@ pub struct TimedCommand {
 pub enum Trash {
     /// A freed or replaced buffer.
     Buffer(Box<Buffer>),
+    /// Parameters of a buffer generator that ran or was discarded.
+    BufferGenArgs(Box<[f32]>),
     /// A freed or replaced streaming-playback endpoint (its rings drop off the audio thread).
     Stream(Box<StreamPlayback>),
     /// A freed or replaced streaming-recording endpoint (its rings drop off the audio thread).
     Recording(Box<StreamRecording>),
     /// An ended synth's unit-pool allocation table, its regions already returned to the pool.
     AuxSlots(AuxSlots),
+    /// The World's node-op buffer, replaced by a larger one.
+    NodeOps(Vec<NodeOp>),
 }
 
 /// A node's tree position, carried by every node-lifecycle notification so a client can mirror the
@@ -550,10 +593,34 @@ pub enum Reply {
         /// Whether control values are included.
         flag: i32,
     },
-    /// Opens a `/g_dumpTree` body stream (routed to the dispatcher's text sink).
-    DumpTreeHeader {
-        /// Whether control values are included.
-        flag: i32,
+    /// Opens a `/g_dumpTree` text (`NODE TREE Group <group>`), printed by a dump function whose
+    /// indent is zero (scsynth's `Group_DumpNodeTree` or `Group_DumpNodeTreeAndControls`).
+    DumpHeader {
+        /// The dumping group's client id.
+        group: i32,
+    },
+    /// One dumped node, printed `depth` indents deep.
+    DumpRow {
+        /// The node's client id.
+        node: i32,
+        /// Indents before the row.
+        depth: u32,
+        /// A synth's def-table slot, or `-1` for a group.
+        def: i32,
+        /// `-1` without controls, else how many [`DumpControl`](Self::DumpControl)s follow.
+        controls: i32,
+    },
+    /// The next control of the preceding [`DumpRow`](Self::DumpRow), in index order.
+    DumpControl {
+        /// Its value.
+        value: f32,
+        /// The bus it reads instead, if mapped, and whether that is an audio bus.
+        map: Option<(u32, bool)>,
+    },
+    /// Closes the text opened by the matching [`DumpHeader`](Self::DumpHeader).
+    DumpFooter {
+        /// The dumping group's client id.
+        group: i32,
     },
     /// One node in a tree body stream (pre-order). `num_children` is `-1` for a synth.
     QueryTreeNode {

@@ -2,22 +2,24 @@
 //! `FreeSelfWhenDone`/`PauseSelfWhenDone`, and the by-id `Free`/`Pause`.
 //!
 //! Most act on the *enclosing synth* by returning a [`DoneAction`] the engine applies after the
-//! block: `FreeSelf`/`PauseSelf` fire on a rising trigger; `FreeSelfWhenDone`/`PauseSelfWhenDone`
-//! fire once a watched source unit finishes (reading its done flag - scsynth's `mDone`). `Done` is a
-//! pure observer that outputs `1` once its source is done. `Free`/`Pause` instead act on *another*
-//! node by id, emitting a deferred node op the engine applies after the tree walk. The trigger/source
-//! signal is passed through to the output (sclang's `^in`), so it can still feed the rest of the
-//! graph.
+//! synth's block: `FreeSelf`/`PauseSelf` fire on a rising trigger; `FreeSelfWhenDone`/
+//! `PauseSelfWhenDone` fire once a watched source unit finishes (reading its done flag - scsynth's
+//! `mDone`). `Done` is a pure observer that outputs `1` once its source is done. `Free`/`Pause`
+//! instead act on *another* node by id, emitting a node op the engine applies after the synth's
+//! block. The trigger/source signal is passed through to the output (sclang's `^in`), so it can
+//! still feed the rest of the graph.
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, NodeOp, NodeOpKind, ProcessCtx, Unit, unit_spec};
+use crate::unit::{
+    BuiltUnit, DoneAction, InputSource, NodeOp, NodeOpKind, ProcessCtx, Unit, unit_spec,
+};
 
 /// `FreeSelf.kr(in)` / `PauseSelf.kr(in)`: on a rising edge of `in` (crossing above zero), return a
-/// [`DoneAction`] - free or pause the enclosing synth - applied by the engine after the block. The
-/// trigger is passed through to the output (when the unit has one), as scsynth does.
+/// [`DoneAction`] - free or pause the enclosing synth - applied by the engine after the synth's
+/// block. The trigger is passed through to the output (when the unit has one), as scsynth does.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct SelfTrig {
@@ -132,7 +134,9 @@ impl UnitDef for DoneCtor {
 
 /// `FreeSelfWhenDone.kr(src)` / `PauseSelfWhenDone.kr(src)`: when the source unit finishes, return a
 /// [`DoneAction`] - free or pause the enclosing synth. The source's signal is passed through to the
-/// output (as scsynth does), so the unit can be inserted transparently in a chain.
+/// output (as scsynth does), so the unit can be inserted transparently in a chain. Once it fires, or
+/// from the start when its input is a constant, it outputs zero and never fires again (scsynth's
+/// `ClearUnitOutputs`).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct WhenDone {
@@ -142,6 +146,8 @@ pub struct WhenDone {
     has_output: u32,
     /// The [`DoneAction`] tag to return once the source is done (`FreeSelf` or `PauseSelf`).
     action: u32,
+    /// `0`/`1`: whether the unit has switched to clearing its output.
+    cleared: u32,
 }
 
 impl WhenDone {
@@ -150,12 +156,19 @@ impl WhenDone {
 
 impl Unit for WhenDone {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        if self.cleared != 0 {
+            if self.has_output != 0 {
+                ctx.outs.audio(0).fill(0.0);
+            }
+            return DoneAction::Nothing;
+        }
         let done = source_done(self.src, ctx);
         if self.has_output != 0 {
             let passthrough = ctx.ins.control(Self::IN);
             ctx.outs.audio(0).fill(passthrough);
         }
         if done {
+            self.cleared = 1;
             DoneAction::from_tag(self.action)
         } else {
             DoneAction::Nothing
@@ -163,12 +176,19 @@ impl Unit for WhenDone {
     }
 }
 
-/// Build a [`WhenDone`] firing `action` once its source is done.
+/// Build a [`WhenDone`] firing `action` once its source is done. A constant input has no source unit
+/// (scsynth's `mFromUnit` is null), so the unit clears from the start; a parameter's source is its
+/// `Control` unit, which never finishes.
 fn build_when_done(ctx: &BuildContext<'_>, action: DoneAction) -> Result<BuiltUnit, BuildError> {
+    let constant = !matches!(
+        ctx.input_sources.first(),
+        Some(InputSource::Control(_) | InputSource::Audio(_) | InputSource::Demand(_))
+    );
     Ok(unit_spec(WhenDone {
         src: source_unit(ctx),
         has_output: (ctx.num_outputs > 0) as u32,
         action: action.to_tag(),
+        cleared: constant as u32,
     }))
 }
 
@@ -190,9 +210,9 @@ impl UnitDef for PauseSelfWhenDoneCtor {
     }
 }
 
-/// `Free.kr(trig, id)`: on a rising edge of `trig`, free the node with client id `id` (any node, not
-/// just the enclosing synth). The engine applies the free after the block. The trigger is passed
-/// through to the output.
+/// `Free.kr(trig, id)`: on a rising edge of `trig`, end the node with client id `id` (any node, not
+/// just the enclosing synth), which the walk deletes when it next reaches it (scsynth's `NodeEnd`).
+/// The trigger is passed through to the output.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Free {
@@ -239,12 +259,13 @@ impl UnitDef for FreeCtor {
         Ok(unit_spec(Free {
             prev: 0.0,
             has_output: (ctx.num_outputs > 0) as u32,
-        }))
+        })
+        .with_node_ops(1))
     }
 }
 
 /// `Pause.kr(gate, id)`: pause (gate `0`) or resume (gate non-zero) the node with client id `id`
-/// whenever the gate's state *changes*, applied after the block. Starts assuming the target runs
+/// whenever the gate's state *changes*, applied after the synth's block. Starts assuming the target runs
 /// (scsynth's `m_state = 1`), so a gate that begins low pauses it. The gate is passed through.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -293,6 +314,7 @@ impl UnitDef for PauseCtor {
         Ok(unit_spec(Pause {
             state: 1,
             has_output: (ctx.num_outputs > 0) as u32,
-        }))
+        })
+        .with_node_ops(1))
     }
 }
