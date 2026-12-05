@@ -241,14 +241,16 @@ fn n_map_maps_control_to_bus() {
     let a = render(&mut world, SR as usize / 4);
     assert_dominant(&a, 220.0, 440.0);
 
-    // Move the bus; the mapped control follows.
+    // A map past the last bus is ignored, as scsynth's `Graph_MapControl` ignores it. Move the bus;
+    // the mapped control follows.
+    controller.map_control(node, 0, Some(1 << 20)).unwrap();
     controller.set_control_bus(7, 660.0).unwrap();
     let _ = render(&mut world, 512);
     let b = render(&mut world, SR as usize / 4);
     assert_dominant(&b, 660.0, 220.0);
 
-    // Unmap and set the control directly: it no longer follows the bus.
-    controller.map_control(node, 0, None).unwrap();
+    // Set the control directly, which unmaps it (scsynth's `Graph_SetControl`): it no longer
+    // follows the bus.
     controller.set_control(node, 0, 440.0).unwrap();
     controller.set_control_bus(7, 660.0).unwrap();
     let _ = render(&mut world, 512);

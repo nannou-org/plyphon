@@ -34,7 +34,9 @@ use plyphon_dsp::ops;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_dsp::rng::Rng;
 use plyphon_dsp::wavetable::Wavetables;
-use plyphon_unit::graphdef::{BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, Span};
+use plyphon_unit::graphdef::{
+    AudioParamState, BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, Span,
+};
 use plyphon_unit::unit::{
     self, Aux, AuxAlloc, DemandAccess, DemandWorld, DoneAction, DoneState, InitCtx, Inputs,
     LocalBufs, LocalBus, NodeMsg, NodeMsgSink, NodeOp, NodeOpKind, NodeOpSink, Outputs, ProcessCtx,
@@ -285,6 +287,7 @@ impl Graph {
             mut lbuf_meta,
             mut amaps,
             mut lag_state,
+            mut audio_state,
             mut lbuf_samples,
         }) = carve(block.pool, &self.block, &layout, self.local_samples)
         else {
@@ -324,64 +327,116 @@ impl Graph {
                 _ => (0, 0.0),
             };
 
-            // Apply control-bus mappings (`/n_map`): a mapped parameter takes the bus's current value.
-            for (p, &bus) in pmaps.iter().enumerate() {
-                if bus != u32::MAX {
-                    ctrl[def.param_wires()[p] as usize] =
-                        unit::control_in(block.buses, bus as usize);
+            // The parameter units read each parameter through its map (scsynth's `mMapControls`):
+            // its value slot, a control bus, or the first sample of an audio bus (`mapin[i][0]`).
+            let maps = Maps {
+                control: pmaps,
+                audio: amaps,
+            };
+            // `Control`/`TrigControl`: the mapped value, every tick.
+            for cp in def.control_params() {
+                let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
+                ctrl[cp.wire as usize] = value;
+            }
+            // `LagControl`: one one-pole step toward the mapped value per World block, on its first
+            // tick, flushed with `zapgremlins` so it settles to exactly 0. The constructor seeds the
+            // state from the mapped value and takes one step itself, so a synth starts at the value
+            // set before its first block.
+            if tick == 0 {
+                for (lp, y1) in def.lag_params().iter().zip(lag_state.iter_mut()) {
+                    let z = maps.read(block.buses, ctrl, lp.param, lp.value_slot);
+                    if first {
+                        *y1 = z;
+                        *y1 = ops::zapgremlins(z + lp.b1 * (*y1 - z));
+                    }
+                    if calc {
+                        *y1 = ops::zapgremlins(z + lp.b1 * (*y1 - z));
+                    }
+                    ctrl[lp.wire as usize] = *y1;
                 }
             }
-            // Fill each audio-rate param's (`AudioControl`) audio wire: from this tick's slice of a
-            // mapped audio bus (`/n_mapa`) if set, otherwise from its value slot (a control wire,
-            // possibly just updated by `/n_map`). Audio-rate consumers read the param as a block.
-            for ap in def.audio_params() {
-                let dst = ap.wire as usize * bs;
-                let bus = amaps[ap.param as usize];
-                if bus != u32::MAX {
-                    // Read this tick's `bs / resample` World-rate samples from the bus and
-                    // zero-order-hold them up to the graph wire's `bs` samples (an identity copy when
-                    // not reblocked/resampled: `tick == 0`, `resample == 1`). Only a bus written
-                    // *this* block is read - scsynth's `Graph_Calc` checks `mAudioBusTouched` for a
-                    // mapped audio param exactly as `In.ar` does - so a stale bus reads as silence.
-                    let touched =
-                        unit::audio_in_touched(block.buses, bus as usize, block.buf_counter);
-                    let chan = unit::audio_in(block.buses, bus as usize);
-                    let world_samples = bs / resample;
-                    let off = tick * world_samples;
-                    if touched && chan.len() >= off + world_samples {
-                        if resample == 1 {
-                            // The common (non-oversampled) case: a straight copy, with no
-                            // per-sample division for the compiler to grind through.
-                            audio[dst..dst + bs].copy_from_slice(&chan[off..off + bs]);
+            // `AudioControl`: the param's audio wire holds its value, ramps across the block to a
+            // mapped control bus, or copies this tick's slice of a mapped audio bus.
+            for (ap, st) in def.audio_params().iter().zip(audio_state.iter_mut()) {
+                let dst = &mut audio[ap.wire as usize * bs..][..bs];
+                let map = maps.get(ap.param);
+                // The constructor starts the ramp at the mapped value, and its one-sample calc steps
+                // it by nothing (so an infinite value becomes NaN).
+                if first {
+                    st.prev_val = maps.read(block.buses, ctrl, ap.param, ap.value_slot);
+                    st.used = 0;
+                    st.prev_bus = map;
+                    if num_ticks == 1 && map[0] != u32::MAX {
+                        let next = unit::control_in(block.buses, map[0] as usize);
+                        st.prev_val += (next - st.prev_val) * block.audio.slope_factor as f32;
+                    }
+                }
+                if st.prev_bus != map {
+                    st.used = 0;
+                    st.prev_bus = map;
+                }
+                match map {
+                    [u32::MAX, u32::MAX] => dst.fill(ctrl[ap.value_slot as usize]),
+                    [u32::MAX, bus] => {
+                        // As `InFeedback`: a bus written this block is copied and marked used, one
+                        // written last block is copied unless it was used then (its writer stopped,
+                        // so it reads as silence once), and an older one reads as silence. A
+                        // reblocked graph judges the bus on its first tick.
+                        let bus = bus as usize;
+                        if tick == 0 {
+                            let written = |n| unit::audio_in_touched(block.buses, bus, n);
+                            st.age = match block.buf_counter {
+                                n if written(n) => 0,
+                                n if written(n.wrapping_sub(1)) => 1,
+                                _ => 2,
+                            };
+                        }
+                        if st.age == 0 || st.age == 1 && st.used == 0 {
+                            // This tick's World-rate samples, zero-order-held up to the graph rate.
+                            let chan = unit::audio_in(block.buses, bus);
+                            let off = tick * bs / resample;
+                            if resample == 1 {
+                                dst.copy_from_slice(&chan[off..off + bs]);
+                            } else {
+                                for (j, slot) in dst.iter_mut().enumerate() {
+                                    *slot = chan[off + j / resample];
+                                }
+                            }
+                            if st.age == 0 {
+                                st.used = 1;
+                            }
                         } else {
-                            for (j, slot) in audio[dst..dst + bs].iter_mut().enumerate() {
-                                *slot = chan[off + j / resample];
+                            dst.fill(0.0);
+                            if st.age > 1 || tick == num_ticks - 1 {
+                                st.used = 0;
                             }
                         }
-                    } else {
-                        audio[dst..dst + bs].fill(0.0);
                     }
-                } else {
-                    audio[dst..dst + bs].fill(ctrl[ap.value_slot as usize]);
+                    [bus, _] => {
+                        let next = unit::control_in(block.buses, bus as usize);
+                        let cur = st.prev_val;
+                        if num_ticks == 1 {
+                            // An accumulated ramp, whose end the next block's ramp starts from.
+                            let slope = (next - cur) * block.audio.slope_factor as f32;
+                            let mut v = cur;
+                            for slot in dst.iter_mut() {
+                                *slot = v;
+                                v += slope;
+                            }
+                            st.prev_val = v;
+                        } else {
+                            // Reblocked, each sample is computed from the World block's slope and
+                            // the next block's ramp starts from the bus value.
+                            let slope = ((next - cur) as f64 * block.audio.slope_factor) as f32;
+                            for (j, slot) in dst.iter_mut().enumerate() {
+                                *slot = cur + slope * ((tick * bs + j) / resample) as f32;
+                            }
+                            if tick == num_ticks - 1 {
+                                st.prev_val = next;
+                            }
+                        }
+                    }
                 }
-            }
-            // De-zipper each lagged param (`LagControl`): one one-pole step per control tick from its
-            // value slot (possibly just `/n_map`'d) into its lagged output wire. On the first tick
-            // the state seeds from the live value slot - scsynth's `LagControl_Ctor`
-            // (`m_y1[i] = mapin[i][0]`) runs at first calc, after `/s_new`'s control pairs or a
-            // pre-first-block `/n_set`/`/n_map` landed - so the first tick holds steady at the
-            // current value with no ramp from the default.
-            for (li, lp) in def.lag_params().iter().enumerate() {
-                let x = ctrl[lp.value_slot as usize];
-                if first {
-                    lag_state[li] = x;
-                }
-                // scsynth's `LagControl_next_k` (`IOUGens.cpp`) flushes the step with
-                // `zapgremlins`, so a lagged control settles to exactly 0 instead of resting on a
-                // denormal - a gate fed through it must reach 0 to re-arm an `EnvGen`.
-                let y = ops::zapgremlins(x + lp.b1 * (lag_state[li] - x));
-                lag_state[li] = y;
-                ctrl[lp.wire as usize] = y;
             }
 
             if tracing && tick == 0 {
@@ -479,6 +534,7 @@ impl Graph {
                         lbuf_meta,
                         amaps,
                         lag_state,
+                        audio_state,
                         lbuf_samples,
                     } = spans;
                     // A failed allocation leaves the record without storage; the `LocalBuf` then
@@ -698,11 +754,13 @@ impl Graph {
         ctor_ops
     }
 
-    /// Set control parameter `param` to `value`. No-op if out of range. Allocation-free (RT-safe).
+    /// Set control parameter `param` to `value` and unmap it (scsynth's `Graph_SetControl`). No-op if
+    /// out of range. Allocation-free (RT-safe).
     pub(crate) fn set_control(&mut self, pool: &mut Pool, param: usize, value: f32) {
         if let Some(&wire) = self.def.param_wires().get(param) {
             let bytes = &mut pool.slice_mut(&self.block)[self.def.layout().control.range()];
             cast_slice_mut::<u8, f32>(bytes)[wire as usize] = value;
+            self.map_control(pool, param, None, false, 0);
         }
     }
 
@@ -741,22 +799,31 @@ impl Graph {
         self.def.units().len()
     }
 
-    /// Map control parameter `param` to control `bus` (or unmap it with `None`). While mapped, the
-    /// parameter takes the bus's value at the start of every block. No-op if out of range.
-    pub(crate) fn map_control(&mut self, pool: &mut Pool, param: usize, bus: Option<u32>) {
-        if param < self.def.num_params() {
-            let bytes = &mut pool.slice_mut(&self.block)[self.def.layout().pmaps.range()];
-            cast_slice_mut::<u8, u32>(bytes)[param] = bus.unwrap_or(u32::MAX);
+    /// Map control parameter `param` to control `bus`, or to audio `bus` if `audio`, or unmap it with
+    /// `None` (scsynth's `Graph_MapControl`/`Graph_MapAudioControl`). A parameter reads through one
+    /// map at a time, and a `bus` past the `num_buses` channels leaves it as it was. No-op if out of
+    /// range.
+    pub(crate) fn map_control(
+        &mut self,
+        pool: &mut Pool,
+        param: usize,
+        bus: Option<u32>,
+        audio: bool,
+        num_buses: usize,
+    ) {
+        if param >= self.def.num_params() || bus.is_some_and(|b| b as usize >= num_buses) {
+            return;
         }
-    }
-
-    /// Map audio-rate parameter `param` to audio `bus` (or unmap it with `None`) for `/n_mapa`. While
-    /// mapped, the parameter's audio wire takes the bus's block each block. No-op if out of range; a
-    /// non-audio param's slot is never read, so this is effectively a no-op there too.
-    pub(crate) fn map_control_audio(&mut self, pool: &mut Pool, param: usize, bus: Option<u32>) {
-        if param < self.def.num_params() {
-            let bytes = &mut pool.slice_mut(&self.block)[self.def.layout().amaps.range()];
-            cast_slice_mut::<u8, u32>(bytes)[param] = bus.unwrap_or(u32::MAX);
+        let layout = self.def.layout();
+        let block = pool.slice_mut(&self.block);
+        let bus = bus.unwrap_or(u32::MAX);
+        let maps = if audio {
+            [u32::MAX, bus]
+        } else {
+            [bus, u32::MAX]
+        };
+        for (span, bus) in [layout.pmaps, layout.amaps].into_iter().zip(maps) {
+            cast_slice_mut::<u8, u32>(&mut block[span.range()])[param] = bus;
         }
     }
 }
@@ -773,7 +840,35 @@ struct Spans<'p> {
     lbuf_meta: &'p mut [LocalBufMeta],
     amaps: &'p [u32],
     lag_state: &'p mut [f32],
+    audio_state: &'p mut [AudioParamState],
     lbuf_samples: &'p mut [f32],
+}
+
+/// A synth's bus maps (scsynth's `mMapControls`): a control bus and an audio bus per parameter,
+/// `u32::MAX` when unset, at most one of them set.
+struct Maps<'a> {
+    control: &'a [u32],
+    audio: &'a [u32],
+}
+
+impl Maps<'_> {
+    /// Parameter `p`'s `[control, audio]` bus maps.
+    fn get(&self, p: u32) -> [u32; 2] {
+        [self.control[p as usize], self.audio[p as usize]]
+    }
+
+    /// What parameter `p` reads through its map (scsynth's `mapin[i][0]`): its value slot `slot`, a
+    /// control bus, or the first sample of an audio bus's World block.
+    fn read(&self, buses: &Buses, ctrl: &[f32], p: u32, slot: u32) -> f32 {
+        match self.get(p) {
+            [u32::MAX, u32::MAX] => ctrl[slot as usize],
+            [u32::MAX, bus] => unit::audio_in(buses, bus as usize)
+                .first()
+                .copied()
+                .unwrap_or(0.0),
+            [bus, _] => unit::control_in(buses, bus as usize),
+        }
+    }
 }
 
 /// Carve `block` into its spans, with `local_samples` samples of local-buffer storage appended.
@@ -796,6 +891,7 @@ fn carve<'p>(
         lbuf_meta,
         amaps,
         lag_state,
+        audio_state,
         lbuf_samples,
     ] = pool
         .slice_mut(block)
@@ -810,6 +906,7 @@ fn carve<'p>(
             layout.local_buf_meta.range(),
             layout.amaps.range(),
             layout.lag_state.range(),
+            layout.audio_state.range(),
             local_bufs,
         ])
         .ok()?;
@@ -824,6 +921,7 @@ fn carve<'p>(
         lbuf_meta: cast_slice_mut(lbuf_meta),
         amaps: cast_slice(amaps),
         lag_state: cast_slice_mut(lag_state),
+        audio_state: cast_slice_mut(audio_state),
         lbuf_samples: cast_slice_mut(lbuf_samples),
     })
 }

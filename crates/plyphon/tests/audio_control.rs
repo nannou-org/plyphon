@@ -1,6 +1,6 @@
 //! AudioControl (rate-aware params): an audio-rate parameter's value is lifted to an audio wire each
-//! block, so it feeds audio-rate inputs. `/n_set` and `/n_map` still target the param's value slot
-//! (unchanged), and the audio wire follows.
+//! block, so it feeds audio-rate inputs. Mapped with `/n_map` the wire ramps to the control bus, and
+//! with `/n_mapa` it copies the audio bus, as scsynth's `AudioControl` does.
 
 use plyphon::{
     AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
@@ -8,19 +8,25 @@ use plyphon::{
 
 const BLOCK: usize = 64;
 
+/// One output, so private audio buses start at 1.
 fn opts() -> Options {
     Options {
         sample_rate: 48_000.0,
         output_channels: 1,
+        input_channels: 0,
         block_size: BLOCK,
         ..Options::default()
     }
 }
 
-fn one(world: &mut World) -> f32 {
+fn block(world: &mut World) -> Vec<f32> {
     let mut buf = vec![0.0f32; BLOCK];
     world.fill(&mut buf, 1);
-    buf[0]
+    buf
+}
+
+fn one(world: &mut World) -> f32 {
+    block(world)[0]
 }
 
 /// `Out.ar(0, amp)` where `amp` is an audio param. `Out.ar` reads an *audio* input, so this only
@@ -58,44 +64,54 @@ fn audio_control_lifts_value_to_an_audio_wire() {
     );
 }
 
-#[test]
-fn audio_control_follows_n_map() {
-    let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(audio_param_def());
-    let node = controller
-        .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
-        .unwrap();
-    // /n_map the audio param to control bus 0: the bus fills the value slot, which fills the wire.
-    controller.set_control_bus(0, 0.5).unwrap();
-    controller.map_control(node, 0, Some(0)).unwrap();
+/// Samples 0, 1, 17 and 63 of blocks 2-4, from compiled scsynth: the param is set to 0.5 before
+/// block 1, mapped to control bus 0 at 0.7 before block 2, and the bus moves to 0.2 before block 3.
+/// The ramp starts at the constructor's 0.3, as an unmapped `AudioControl` keeps its ramp start, and
+/// accumulates; reblocked, each sample is computed from the World block's slope.
+#[rustfmt::skip]
+const RAMPS: [[u32; 12]; 2] = [
+    [0x3e99999a, 0x3e9ccccd, 0x3ecffffd, 0x3f3199a3, 0x3f33333d, 0x3f31333d, 0x3f11333d, 0x3e54ccee,
+     0x3e4ccced, 0x3e4cccec, 0x3e4cccec, 0x3e4cccec],
+    [0x3e99999a, 0x3e9ccccd, 0x3ed00000, 0x3f31999a, 0x3f333333, 0x3f313333, 0x3f113333, 0x3e54cccc,
+     0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd, 0x3e4ccccd],
+];
 
-    assert!(
-        (one(&mut world) - 0.5).abs() < 1e-6,
-        "mapped bus value reaches the audio wire"
-    );
-    controller.set_control_bus(0, 0.9).unwrap();
-    assert!(
-        (one(&mut world) - 0.9).abs() < 1e-6,
-        "the audio param tracks the control bus"
-    );
+#[test]
+fn audio_control_ramps_to_an_n_mapped_bus() {
+    for (reblock, ramp) in [None, Some(16)].into_iter().zip(RAMPS) {
+        let (mut controller, _nrt, mut world) = engine(opts());
+        controller.add_synthdef_rate(audio_param_def(), reblock, 1);
+        let node = controller
+            .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let mut picked = vec![];
+        for b in 0..5 {
+            match b {
+                1 => controller.set_control(node, 0, 0.5).unwrap(),
+                2 => {
+                    controller.set_control_bus(0, 0.7).unwrap();
+                    controller.map_control(node, 0, Some(0)).unwrap();
+                }
+                3 => controller.set_control_bus(0, 0.2).unwrap(),
+                _ => {}
+            }
+            let block = block(&mut world);
+            if b >= 2 {
+                picked.extend([0, 1, 17, 63].map(|i| block[i].to_bits()));
+            }
+        }
+        assert_eq!(picked, ramp);
+    }
 }
 
 #[test]
-fn n_mapa_maps_an_audio_param_to_an_audio_bus() {
-    // input_channels: 0 so private audio buses start at 1 (after the single output channel).
-    let (mut controller, _nrt, mut world) = engine(Options {
-        sample_rate: 48_000.0,
-        output_channels: 1,
-        input_channels: 0,
-        block_size: BLOCK,
-        ..Options::default()
-    });
-    // writer: DC.ar(0.6) -> Out.ar(1) writes private audio bus 1.
-    controller.add_synthdef(SynthDef {
+fn n_mapa_reads_an_audio_bus_as_in_feedback_does() {
+    // writer: DC.ar(v) -> Out.ar(1) writes private audio bus 1.
+    let writer = SynthDef {
         name: "writer".to_string(),
-        params: vec![],
+        params: vec![Param::control("v", 0.0)],
         units: vec![
-            UnitSpec::new("DC", Rate::Audio, vec![InputRef::Constant(0.6)], 1),
+            UnitSpec::new("DC", Rate::Audio, vec![InputRef::Param(0)], 1),
             UnitSpec::new(
                 "Out",
                 Rate::Audio,
@@ -106,30 +122,33 @@ fn n_mapa_maps_an_audio_param_to_an_audio_bus() {
                 0,
             ),
         ],
-    });
-    controller.add_synthdef(audio_param_def());
-    // The writer must run before the reader, so it is at the head.
-    controller
-        .synth_new("writer", ROOT_GROUP_ID, AddAction::Tail)
-        .unwrap();
-    let ac = controller
-        .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
-        .unwrap();
-
-    assert!(
-        (one(&mut world) - 0.3).abs() < 1e-6,
-        "unmapped reads the default"
-    );
-    // /n_mapa the audio param to audio bus 1.
-    controller.map_control_audio(ac, 0, Some(1)).unwrap();
-    assert!(
-        (one(&mut world) - 0.6).abs() < 1e-6,
-        "mapped takes the audio bus block"
-    );
-    // Unmap -> back to the value slot.
-    controller.map_control_audio(ac, 0, None).unwrap();
-    assert!(
-        (one(&mut world) - 0.3).abs() < 1e-6,
-        "unmapped reverts to the value slot"
-    );
+    };
+    // As compiled scsynth: a writer after the reader is read a block late. One before it is read at
+    // once and marks the bus used, so once it runs after the reader again the bus reads as silence
+    // for a block. The last write is still read the block after. Unmapped reads the value again.
+    for reblock in [None, Some(16)] {
+        let (mut controller, _nrt, mut world) = engine(opts());
+        controller.add_synthdef(writer.clone());
+        controller.add_synthdef_rate(audio_param_def(), reblock, 1);
+        let ac = controller
+            .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let w = controller
+            .synth_new("writer", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        controller.map_control_audio(ac, 0, Some(1)).unwrap();
+        let mut firsts = vec![];
+        for b in 0..8 {
+            controller.set_control(w, 0, b as f32 + 1.0).unwrap();
+            match b {
+                2 => controller.move_node(w, ac, AddAction::Before).unwrap(),
+                3 => controller.move_node(w, ac, AddAction::After).unwrap(),
+                5 => controller.free(w).unwrap(),
+                7 => controller.map_control_audio(ac, 0, None).unwrap(),
+                _ => {}
+            }
+            firsts.push(one(&mut world));
+        }
+        assert_eq!(firsts, [0.0, 1.0, 3.0, 0.0, 4.0, 5.0, 0.0, 0.3]);
+    }
 }

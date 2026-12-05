@@ -26,12 +26,25 @@ pub struct OutputWire {
     pub wire: u32,
 }
 
+/// A control-rate parameter (`Control`/`TrigControl`). Its stored value lives in a control wire
+/// (`value_slot`, the `/n_set` target); every control tick its output `wire` (what consumers read)
+/// takes that value, or the bus the parameter is mapped to.
+#[derive(Copy, Clone, Debug)]
+pub struct ControlParam {
+    /// The parameter index (indexes the `pmaps`/`amaps` bus maps).
+    pub param: u32,
+    /// Control-wire index holding the parameter's stored value.
+    pub value_slot: u32,
+    /// Control-wire index of the output (what consumers of the param read).
+    pub wire: u32,
+}
+
 /// An audio-rate parameter (`AudioControl`). Its stored value lives in a control wire (`value_slot`,
-/// the `/n_set`/`/n_map` target) and is lifted to an audio wire (`wire`) at the start of every block,
-/// so it can feed audio-rate inputs; `/n_mapa` instead fills the wire from an audio bus.
+/// the `/n_set` target) and is lifted to an audio wire (`wire`) every block, so it can feed audio-rate
+/// inputs; mapped, the wire ramps to a control bus or copies an audio bus.
 #[derive(Copy, Clone, Debug)]
 pub struct AudioParam {
-    /// The parameter index (indexes the `amaps` audio-bus map for `/n_mapa`).
+    /// The parameter index (indexes the `pmaps`/`amaps` bus maps).
     pub param: u32,
     /// Control-wire index holding the parameter's value.
     pub value_slot: u32,
@@ -44,6 +57,8 @@ pub struct AudioParam {
 /// `wire` (what consumers read), with the per-instance state kept in the `lag_state` span.
 #[derive(Copy, Clone, Debug)]
 pub struct LagParam {
+    /// The parameter index (indexes the `pmaps`/`amaps` bus maps).
+    pub param: u32,
     /// Control-wire index holding the parameter's (un-lagged) value.
     pub value_slot: u32,
     /// Control-wire index of the lagged output (what consumers of the param read).
@@ -92,6 +107,21 @@ pub struct UnitVtbl {
     pub aux_offset: usize,
     /// Bytes this unit's aux region occupies in the `aux` arena (`0` for units with no aux memory).
     pub aux_size: usize,
+}
+
+/// One `AudioControl` channel's running state in a synth's block: scsynth's `m_prevVal`,
+/// `m_busUsedInPrevCycle`, `m_prevBus` and `m_busTouchedCache`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct AudioParamState {
+    /// The value a control-bus ramp starts from.
+    pub prev_val: f32,
+    /// `1` once the mapped audio bus was read in the block it was written.
+    pub used: u32,
+    /// The `(control, audio)` bus maps last seen; a change clears `used`.
+    pub prev_bus: [u32; 2],
+    /// Blocks since the mapped audio bus was written (`2` for two or more), read on the first tick.
+    pub age: u32,
 }
 
 /// One graph-local buffer's (a `LocalBuf`'s) record in a synth's block, indexed by declaration
@@ -177,12 +207,15 @@ pub struct BlockLayout {
     /// One [`LocalBufMeta`] per graph-local buffer (`LocalBuf`), indexed by declaration order.
     /// Empty when the def has no `LocalBuf`.
     pub local_buf_meta: Span,
-    /// Per-parameter audio-bus map (`u32`; `u32::MAX` = unmapped) for `/n_mapa`. Only audio-rate
-    /// parameters read their slot; control params' slots are unused.
+    /// Per-parameter audio-bus map (`u32`; `u32::MAX` = unmapped) for `/n_mapa`. At most one of a
+    /// parameter's two maps is set.
     pub amaps: Span,
     /// One-pole state (`f32`) for each `LagControl` parameter, indexed by lag-param position. Empty
     /// when the def has no lagged params.
     pub lag_state: Span,
+    /// One [`AudioParamState`] per `AudioControl` parameter, indexed by audio-param position. Empty
+    /// when the def has no audio params.
+    pub audio_state: Span,
     /// Graph-local buffer samples (`f32`, interleaved frame-major): each `LocalBuf`'s storage at
     /// the offset its [`LocalBufMeta`] records. The last span, and empty (`len == 0`) as compiled:
     /// the block grows by each `LocalBuf`'s storage on the synth's first block, when its shape is
@@ -228,6 +261,9 @@ pub struct GraphDef {
     /// Control-parameter index -> its value-slot control wire index (the `/n_set`/`/n_map` target,
     /// for every parameter regardless of rate).
     param_wires: Box<[u32]>,
+    /// Control-rate parameters (`Control`/`TrigControl`): each one's `(value_slot, wire)`. The process
+    /// loop writes each output wire from its value slot or mapped bus every tick.
+    control_params: Box<[ControlParam]>,
     /// Audio-rate parameters (`AudioControl`): each one's `(value_slot, audio_wire)`. Empty when the
     /// def has none. The process loop lifts each value slot to its audio wire every block.
     audio_params: Box<[AudioParam]>,
@@ -269,6 +305,7 @@ impl GraphDef {
         demand_state_image: Box<[u8]>,
         control_defaults: Box<[f32]>,
         param_wires: Box<[u32]>,
+        control_params: Box<[ControlParam]>,
         audio_params: Box<[AudioParam]>,
         trig_params: Box<[u32]>,
         lag_params: Box<[LagParam]>,
@@ -288,6 +325,7 @@ impl GraphDef {
             demand_state_image,
             control_defaults,
             param_wires,
+            control_params,
             audio_params,
             trig_params,
             lag_params,
@@ -339,6 +377,11 @@ impl GraphDef {
     /// Control-parameter index -> its value-slot control wire index.
     pub fn param_wires(&self) -> &[u32] {
         &self.param_wires
+    }
+
+    /// The control-rate parameters (`Control`/`TrigControl`), each as `(value_slot, wire)`.
+    pub fn control_params(&self) -> &[ControlParam] {
+        &self.control_params
     }
 
     /// The audio-rate parameters (`AudioControl`), each as `(value_slot, audio_wire)`.
@@ -418,6 +461,7 @@ pub fn build_layout(
     num_local_channels: usize,
     num_local_bufs: usize,
     num_lag_params: usize,
+    num_audio_params: usize,
     block_size: usize,
 ) -> (BlockLayout, Vec<usize>, Vec<usize>, Vec<usize>) {
     let pack = |slots: &[(usize, usize)]| -> (Vec<usize>, usize) {
@@ -484,10 +528,15 @@ pub fn build_layout(
         off: amaps.off + amaps.len,
         len: num_lag_params * 4,
     };
+    // One `AudioParamState` per audio param (`AudioControl`), 4-byte-aligned after the lag state.
+    let audio_state = Span {
+        off: lag_state.off + lag_state.len,
+        len: num_audio_params * core::mem::size_of::<AudioParamState>(),
+    };
     // The graph-local buffer samples go last, 4-byte-aligned, so the block can grow by each
     // `LocalBuf`'s storage at synth start without moving any other span.
     let local_bufs = Span {
-        off: lag_state.off + lag_state.len,
+        off: audio_state.off + audio_state.len,
         len: 0,
     };
     let total = local_bufs.off;
@@ -503,6 +552,7 @@ pub fn build_layout(
             local_buf_meta,
             amaps,
             lag_state,
+            audio_state,
             local_bufs,
             total,
         },
@@ -519,7 +569,8 @@ mod tests {
     /// Lay out a block with a single 8-byte state slot and the given aux slots, returning the layout
     /// and the per-unit aux offsets. Everything but `aux_slots` is held fixed.
     fn layout(aux_slots: &[(usize, usize)]) -> (super::BlockLayout, alloc::vec::Vec<usize>) {
-        let (l, _state, _demand, aux) = build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 64);
+        let (l, _state, _demand, aux) =
+            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 64);
         (l, aux)
     }
 
