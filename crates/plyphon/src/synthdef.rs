@@ -336,6 +336,7 @@ impl SynthDef {
                     param: p as u32,
                     value_slot,
                     wire,
+                    trig: param.is_trig,
                 });
                 if param.is_trig {
                     trig_params.push(value_slot);

@@ -333,10 +333,11 @@ impl Graph {
                 control: pmaps,
                 audio: amaps,
             };
-            // `Control`/`TrigControl`: the mapped value, every tick.
+            // `Control`/`TrigControl`: the mapped value, every tick. `TrigControl_Ctor` outputs 0, so
+            // the constructors read 0 from a trig param (set to its value before the first calc).
             for cp in def.control_params() {
                 let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
-                ctrl[cp.wire as usize] = value;
+                ctrl[cp.wire as usize] = if first && cp.trig { 0.0 } else { value };
             }
             // `LagControl`: one one-pole step toward the mapped value per World block, on its first
             // tick, flushed with `zapgremlins` so it settles to exactly 0. The constructor seeds the
@@ -459,6 +460,16 @@ impl Graph {
             let calc_units = if calc { def.units().len() } else { 0 };
             for step in 0..construct_order.len() + calc_units {
                 let construct = step < construct_order.len();
+                if first && step == construct_order.len() {
+                    let maps = Maps {
+                        control: pmaps,
+                        audio: amaps,
+                    };
+                    for cp in def.control_params().iter().filter(|cp| cp.trig) {
+                        let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
+                        ctrl[cp.wire as usize] = value;
+                    }
+                }
                 let i = match construct_order.get(step) {
                     None => step - construct_order.len(),
                     Some(&ConstructorUnit::Calc(index)) => index as usize,

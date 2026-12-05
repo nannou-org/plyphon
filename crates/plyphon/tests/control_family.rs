@@ -78,6 +78,21 @@ fn trig_control_default_fires_on_first_block() {
     assert_eq!(one(&mut world), 0.0, "then resets to 0");
 }
 
+/// `TrigControl_Ctor` outputs 0, so `Ramp.ar(t)` starts at 0 though `t` is 1 in its first block (by
+/// hand from scsynth's IOUGens.cpp and FilterUGens.cpp).
+#[test]
+fn constructors_read_a_trig_control_as_0() {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    let mut ramp = def("ramp", Param::trig("t", 1.0));
+    let inputs = vec![InputRef::Param(0), InputRef::Constant(1.0)];
+    ramp.units[0] = UnitSpec::new("Ramp", Rate::Audio, inputs, 1);
+    controller.add_synthdef(ramp);
+    controller
+        .synth_new("ramp", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    assert_eq!(one(&mut world), 0.0);
+}
+
 #[test]
 fn lag_control_dezippers_a_step() {
     let (mut controller, _nrt, mut world) = engine(opts());

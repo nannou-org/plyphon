@@ -37,6 +37,8 @@ pub struct ControlParam {
     pub value_slot: u32,
     /// Control-wire index of the output (what consumers of the param read).
     pub wire: u32,
+    /// Whether this is a `TrigControl`, whose constructor outputs 0.
+    pub trig: bool,
 }
 
 /// An audio-rate parameter (`AudioControl`). Its stored value lives in a control wire (`value_slot`,
