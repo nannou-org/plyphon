@@ -46,6 +46,8 @@ pub struct ControlParam {
 pub struct AudioParam {
     /// The parameter index (indexes the `pmaps`/`amaps` bus maps).
     pub param: u32,
+    /// The parameter index of output 0 of its `AudioControl`, whose map it watches.
+    pub head: u32,
     /// Control-wire index holding the parameter's value.
     pub value_slot: u32,
     /// Audio-wire index the value is lifted to each block (what consumers of the param read).
@@ -118,7 +120,8 @@ pub struct AudioParamState {
     pub prev_val: f32,
     /// `1` once the mapped audio bus was read in the block it was written.
     pub used: u32,
-    /// The `(control, audio)` bus maps last seen; a change clears `used`.
+    /// The `(control, audio)` bus maps of its `AudioControl`'s output 0 last seen; a change clears
+    /// `used`.
     pub prev_bus: [u32; 2],
     /// Blocks since the mapped audio bus was written (`2` for two or more), read on the first tick.
     pub age: u32,
