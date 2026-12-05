@@ -272,17 +272,26 @@ impl UnitDef for COscCtor {
     }
 }
 
-/// The two consecutive wavetables at `bufindex`/`bufindex + 1` in the buffer table, for a
-/// crossfaded (`VOsc`-style) read. `None` unless both slots hold valid, equal-size wavetables -
-/// scsynth's `VOsc` silences a missing/mismatched bank member. Resolved once per `bufindex` change
-/// (the loops below cache the pair), not per sample.
+/// The two consecutive wavetables from `bufindex`, for a crossfaded (`VOsc`-style) read, as
+/// scsynth's `VOscGetBuf` (OscUGens.cpp:1744-1764) finds `bufs[0]` and `bufs[1]`: in the world's
+/// buffers, in the synth's local ones from a number past those, and world buffers 0 and 1 from a
+/// number past both or from the last world buffer, whose `localBufNum` of -1 fails the unsigned
+/// compare. `None` unless both hold valid, equal-size wavetables - scsynth's `VOsc` silences a
+/// missing/mismatched bank member. Resolved once per `bufindex` change (the loops below cache the
+/// pair), not per sample.
 fn wavetable_pair<'a>(
     buffers: &'a BufferTable,
     local: &'a crate::unit::LocalBufs<'_>,
     bufindex: usize,
 ) -> Option<(&'a [f32], &'a [f32])> {
-    let t0 = unit::buffer_at(buffers, local, bufindex).and_then(wavetable_data)?;
-    let t1 = unit::buffer_at(buffers, local, bufindex + 1).and_then(wavetable_data)?;
+    // The last local buffer's pair ends past them: undefined behaviour in scsynth, no pair here.
+    let first = match bufindex.checked_sub(unit::num_buffers(buffers)) {
+        Some(i) if i >= local.len() => 0,
+        None if bufindex + 1 == unit::num_buffers(buffers) => 0,
+        _ => bufindex,
+    };
+    let t0 = unit::buffer_lookup(buffers, local, first).and_then(wavetable_data)?;
+    let t1 = unit::buffer_lookup(buffers, local, first + 1).and_then(wavetable_data)?;
     (t0.len() == t1.len()).then_some((t0, t1))
 }
 

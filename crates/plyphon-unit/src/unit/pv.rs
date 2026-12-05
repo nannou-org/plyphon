@@ -168,6 +168,8 @@ pub fn pv_pair_frame(ctx: &mut ProcessCtx<'_>, convert: Convert) -> Option<(usiz
     *ctx.outs.control(0) = fbufnum1;
     let (a, b) = (fbufnum1 as usize, fbufnum2 as usize);
     let samples = |i| unit::buffer_at(ctx.buffers, &ctx.local_bufs, i).map(|buf| buf.data().len());
+    // Two missing buffers pass `PV_GET_BUF2`'s size check, then run on null data in scsynth
+    // (undefined behaviour); plyphon stops here.
     match (samples(a), samples(b)) {
         (Some(samples_a), Some(samples_b)) if samples_a == samples_b => {}
         _ => return None,
@@ -210,6 +212,9 @@ pub fn pv_pair_op(
     b: usize,
     op: impl FnOnce(Spectrum<'_>, Second<'_>),
 ) {
+    // `PV_GET_BUF2` runs on one buffer when both numbers resolve to it.
+    let a = unit::buffer_number(buffers, local_bufs, a);
+    let b = unit::buffer_number(buffers, local_bufs, b);
     if a == b {
         if let Some(mut buf) = unit::buffer_at_mut(buffers, local_bufs, a)
             && let Some(p) = Spectrum::new(buf.data_mut())

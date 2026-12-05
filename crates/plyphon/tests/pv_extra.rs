@@ -552,6 +552,13 @@ fn fft_trigger_announces_a_frame_every_hop() {
         [7.0; 3],
         "missing buffer"
     );
+    // x86 casts NaN to `INT_MIN`, and `INT_MIN - 1` wraps to `INT_MAX` blocks between frames.
+    assert_eq!(trigger_outputs(c(3.0), f32::NAN, 64, 0, 3), [-1.0; 3]);
+    // x86's `(uint32)` keeps the low 32 bits of a 64-bit cast: 2^32 + 512 is buffer 512.
+    assert_eq!(
+        trigger_outputs(c(4_294_967_808.0), 0.5, 64, 0, 2),
+        [512.0; 2]
+    );
 }
 
 #[test]

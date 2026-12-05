@@ -310,7 +310,9 @@ fn buf_info_reports_the_local_shape() {
 #[test]
 fn world_buffers_below_capacity_still_resolve() {
     // A table-installed buffer keeps resolving by its (below-capacity) number, and SetBuf writes it
-    // through the same seam: buffer 0 holds [1, 2, 3, 4], SetBuf overwrites the middle two.
+    // through the same seam: buffer 0 holds [1, 2, 3, 4], SetBuf overwrites the middle two. BufRd
+    // reads it as buffer 37, a local number past the synth's local buffers, which scsynth's
+    // `GET_BUF` reads as buffer 0.
     let (mut controller, _nrt, mut world) = engine(opts());
     controller
         .buffer_set(
@@ -329,7 +331,7 @@ fn world_buffers_below_capacity_still_resolve() {
                 1,
             ),
             frame_phasor(4.0),
-            buf_rd(c(0.0), u(1)),
+            buf_rd(c(MAX_BUFFERS as f32 + 5.0), u(1)),
             out(2),
         ],
     });
@@ -341,6 +343,24 @@ fn world_buffers_below_capacity_still_resolve() {
     let expected = [1.0, 9.0, 8.0, 4.0];
     for (i, &s) in buf.iter().enumerate() {
         assert_eq!(s, expected[i % 4], "sample {i}");
+    }
+}
+
+#[test]
+fn play_buf_with_an_audio_rate_rate_reads_only_world_buffers() {
+    // `PlayBuf_next_aa`/`_ak` read a local buffer's number as buffer 0, here empty
+    // (DelayUGens.cpp:973-976); a control-rate rate (`GET_BUF_SHARED`) reads the local buffer.
+    for (rate, expected) in [(c(1.0), [0.0, 0.0, 5.0, 6.0, 7.0]), (u(2), [0.0; 5])] {
+        let set = vec![u(0), c(2.0), c(3.0), c(5.0), c(6.0), c(7.0)];
+        let play = vec![u(0), rate, c(0.0), c(0.0), c(1.0)];
+        let units = vec![
+            local_buf(1.0, 8.0),
+            UnitSpec::new("SetBuf", Rate::Scalar, set, 1),
+            UnitSpec::new("DC", Rate::Audio, vec![c(1.0)], 1),
+            UnitSpec::new("PlayBuf", Rate::Audio, play, 1),
+            out(3),
+        ];
+        assert_eq!(render(units, 1)[..5], expected);
     }
 }
 

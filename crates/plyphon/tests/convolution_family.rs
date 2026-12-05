@@ -311,10 +311,16 @@ fn convolution3_matches_scsynth_bit_for_bit() {
 
 #[test]
 fn convolution3_without_a_kernel_or_a_usable_frame_is_silenced() {
-    // No kernel buffer (`ConvGetBuffer` fails), and a frame smaller than the block over an audio
-    // input (the reference's block calc copies the block into its `framesize`-sample input frame,
-    // overrunning it).
-    for (label, kernel_buf, framesize) in [("no buffer", 9.0, 16.0), ("small frame", 1.0, 50.0)] {
+    // No kernel buffer (`ConvGetBuffer` fails, Convolution.cpp:254-270, also for a NaN number, which
+    // x86 casts to `INT_MIN`), and a frame smaller than the block over an audio input (the
+    // reference's block calc copies the block into its `framesize`-sample input frame, overrunning
+    // it).
+    let cases = [
+        ("no buffer", 9.0, 16.0),
+        ("NaN", f32::NAN, 64.0),
+        ("small frame", 1.0, 50.0),
+    ];
+    for (label, kernel_buf, framesize) in cases {
         let r = render(&Case {
             unit: "Convolution3",
             rate: Rate::Audio,

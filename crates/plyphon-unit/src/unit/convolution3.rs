@@ -11,9 +11,10 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{
-    Aux, BuiltUnit, DoneAction, InitCtx, LocalBufs, ProcessCtx, Unit, buffer_at, unit_spec_pool,
+    Aux, BuiltUnit, DoneAction, InitCtx, LocalBufs, ProcessCtx, Unit, buffer_lookup, unit_spec_pool,
 };
 use plyphon_dsp::buffer::{BufView, BufferTable};
 use plyphon_dsp::rate::Rate;
@@ -21,15 +22,16 @@ use plyphon_dsp::rate::Rate;
 /// scsynth's `ConvGetBuffer`: resolve the kernel buffer number `bufnum` (the raw input value, cast
 /// as `(int32)ZIN0(i)`), world or graph-local. `None` for a negative number, a number that names no
 /// buffer, or a buffer with no storage; the caller then silences itself for good and marks itself
-/// done, as the reference does (`SETCALC(ClearUnitOutputs)`, `mDone = true`).
+/// done, as the reference does (`SETCALC(ClearUnitOutputs)`, `mDone = true`). A NaN or out-of-range
+/// number casts as x86 does, to `INT_MIN`, and so finds none.
 pub(crate) fn conv_get_buffer<'a>(
     buffers: &'a BufferTable,
     local: &'a LocalBufs<'_>,
     bufnum: f32,
 ) -> Option<BufView<'a>> {
-    let bufnum = bufnum as i32;
+    let bufnum = cvtt(bufnum);
     let index = usize::try_from(bufnum).ok()?;
-    buffer_at(buffers, local, index)
+    buffer_lookup(buffers, local, index)
 }
 
 /// Copy a kernel of `dst.len()` samples from `buf`'s raw interleaved storage, as the reference's

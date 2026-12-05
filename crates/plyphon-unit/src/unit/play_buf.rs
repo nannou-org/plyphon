@@ -7,6 +7,7 @@ use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{self, BuiltUnit, DoneAction, Inputs, Outputs, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::interp::cubicinterp;
 use plyphon_dsp::math;
+use plyphon_dsp::rate::Rate;
 
 /// `PlayBuf.ar(numChannels, bufnum, rate, trigger, startPos, loop, doneAction)`: reads consecutive
 /// frames of buffer `bufnum`, one output per buffer channel, advancing the play head by `rate`
@@ -16,8 +17,8 @@ use plyphon_dsp::math;
 /// rising `trigger` the head jumps to `startPos`; at the end it either wraps (`loop != 0`) or holds
 /// the last frame and fires `doneAction` once. Reading a missing buffer outputs silence.
 ///
-/// `Pod` state for the rt-pool: `f64` head first, then the channel count, previous trigger, and two
-/// `0`/`1` flags - four 4-byte fields, so `repr(C)` packs them with no implicit padding.
+/// `Pod` state for the rt-pool: `f64` head first, then the channel count, previous trigger, and three
+/// `0`/`1` flags and a pad - six 4-byte fields, so `repr(C)` packs them with no implicit padding.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct PlayBuf {
@@ -30,6 +31,9 @@ pub struct PlayBuf {
     started: u32,
     /// `0`/`1`: whether the end-of-buffer done action has already fired (non-looping).
     done: u32,
+    /// `0`/`1`: whether `rate` is audio-rate, scsynth's `PlayBuf_next_aa`/`_ak`.
+    rate_audio: u32,
+    _pad: u32,
 }
 
 impl PlayBuf {
@@ -54,8 +58,17 @@ impl Unit for PlayBuf {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let bufnum = ctx.ins.control(Self::BUFNUM).max(0.0) as usize;
-        let buffer = match unit::buffer_at(ctx.buffers, &ctx.local_bufs, bufnum) {
+        let fbufnum = ctx.ins.control(Self::BUFNUM);
+        // `PlayBuf_next_aa`/`_ak` read any number past the world's buffers, a local one too, as
+        // buffer 0 (DelayUGens.cpp:973-976, :1024-1027); the other calcs use `GET_BUF_SHARED`.
+        let buffer = if self.rate_audio != 0 {
+            let bufnum = fbufnum as usize;
+            let world = bufnum < unit::num_buffers(ctx.buffers);
+            unit::buffer_lookup(ctx.buffers, &ctx.local_bufs, if world { bufnum } else { 0 })
+        } else {
+            unit::buffer_at(ctx.buffers, &ctx.local_bufs, fbufnum.max(0.0) as usize)
+        };
+        let buffer = match buffer {
             Some(buffer) if buffer.num_frames() > 0 => buffer,
             _ => {
                 self.silence(&mut ctx.outs);
@@ -163,6 +176,8 @@ impl UnitDef for PlayBufCtor {
             prev_trig: 0.0,
             started: 0,
             done: 0,
+            rate_audio: (ctx.input_rates.get(PlayBuf::RATE) == Some(&Rate::Audio)) as u32,
+            _pad: 0,
         }))
     }
 }

@@ -129,7 +129,7 @@ impl Unit for Fft {
                     *w = s * win.get(j).copied().unwrap_or(1.0);
                 }
                 if let Some(mut buffer) =
-                    unit::buffer_at_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)
+                    unit::buffer_lookup_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)
                         .filter(|b| b.num_frames() == n)
                     && ctx.fft.forward(n, windowed, buffer.data_mut())
                 {
@@ -235,8 +235,9 @@ impl Unit for Ifft {
         // A ready frame (fbufnum >= 0): inverse-transform it and overlap-add into the ring at `pos`.
         if fbufnum >= 0.0 {
             let bufnum = fbufnum as usize;
-            if let Some(mut buffer) = unit::buffer_at_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)
-                .filter(|b| b.num_frames() == n)
+            if let Some(mut buffer) =
+                unit::buffer_lookup_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)
+                    .filter(|b| b.num_frames() == n)
             {
                 // A polar `PV_*` unit may have left the frame in polar form; restore Cartesian
                 // before the inverse transform (scsynth's `ToComplexApx` in `IFFT_next`).
@@ -294,7 +295,7 @@ fn chain_fftsize(
     bufnum: f32,
     winsize: f32,
 ) -> Option<usize> {
-    let frames = unit::buffer_at(buffers, local, bufnum.max(0.0) as usize)?.num_frames();
+    let frames = unit::buffer_lookup(buffers, local, bufnum.max(0.0) as usize)?.num_frames();
     let winsize = winsize as i32;
     let audiosize = if winsize < 1 {
         frames

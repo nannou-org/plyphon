@@ -5,7 +5,8 @@
 //! `freqScale` holds the original pitch, so the phrase is stretched far longer than it was recorded -
 //! the classic granular time-stretch. Each of the two output channels runs its own independent grain
 //! cloud (with `windowRandRatio`-jittered window sizes), so the pad spreads across the stereo field on
-//! its own. Showcases the granular family's buffer grains (`Warp1`, alongside `GrainBuf`/`TGrains` and
+//! its own. As in scsynth, output channel `n` reads buffer channel `n`, so the phrase is recorded once
+//! per output channel. Showcases the granular family's buffer grains (`Warp1`, alongside `GrainBuf`/`TGrains` and
 //! the triggered `GrainSin`/`GrainFM`/`GrainIn`).
 //!
 //! The buffer is synthesized in-process (no audio file), and the patch is otherwise in-engine (no
@@ -29,9 +30,9 @@ const WINDOW_RAND: f32 = 0.2;
 /// A gentle master gain.
 const GAIN: f32 = 0.5;
 
-/// Synthesize the phrase into a mono buffer: each note is two partials under a raised-sine amplitude
-/// envelope, so it fades in and out and the buffer ends near silence.
-fn phrase_buffer(sample_rate: f32) -> Buffer {
+/// Synthesize the phrase into a buffer of `channels` identical channels: each note is two partials
+/// under a raised-sine amplitude envelope, so it fades in and out and the buffer ends near silence.
+fn phrase_buffer(sample_rate: f32, channels: usize) -> Buffer {
     use std::f32::consts::{PI, TAU};
     let note_len = (sample_rate * NOTE_SECS) as usize;
     let frames = note_len * PHRASE_HZ.len();
@@ -45,8 +46,9 @@ fn phrase_buffer(sample_rate: f32) -> Buffer {
             let tone = (TAU * f * t).sin() * 0.6 + (TAU * 2.0 * f * t).sin() * 0.25;
             tone * env
         })
+        .flat_map(|sample| std::iter::repeat_n(sample, channels))
         .collect();
-    Buffer::from_interleaved(samples, 1, sample_rate as f64)
+    Buffer::from_interleaved(samples, channels, sample_rate as f64)
 }
 
 /// A `MulAdd.kr(src, mul, add)` = `src * mul + add`.
@@ -78,7 +80,7 @@ fn build(sample_rate: f32, channels: usize) -> World {
 
     // The phrase lives in buffer 0; Warp1 reads it by bufnum.
     controller
-        .buffer_set(0, Box::new(phrase_buffer(sample_rate)))
+        .buffer_set(0, Box::new(phrase_buffer(sample_rate, out_channels)))
         .expect("buffer_set");
 
     let mut units = vec![

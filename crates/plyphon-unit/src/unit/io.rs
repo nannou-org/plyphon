@@ -160,23 +160,39 @@ pub fn num_buffers(buffers: &BufferTable) -> usize {
     buffers.capacity()
 }
 
+/// The buffer number `index` reads, as scsynth's `GET_BUF` resolves it (SC_Unit.h:290-319): itself,
+/// or world buffer 0 for a graph-local number past the synth's local buffers.
+pub fn buffer_number(buffers: &BufferTable, local: &LocalBufs<'_>, index: usize) -> usize {
+    match index.checked_sub(buffers.capacity()) {
+        Some(i) if i >= local.len() => 0,
+        _ => index,
+    }
+}
+
 /// The (flat, in-memory) buffer at `index`, if one is installed, for `PlayBuf`.
 ///
 /// An `index` at or past the table's capacity is a graph-local buffer number (`capacity + i`, the
 /// number a `LocalBuf` outputs - scsynth's `world->mNumSndBufs + i`) and resolves into `local`
-/// instead, so every buffer consumer reads local buffers with no special-casing. Where scsynth's
-/// `CTOR_GET_BUF` falls back to world buffer 0 for an out-of-range local number, plyphon treats it
-/// as missing (`None`).
+/// instead, so every buffer consumer reads local buffers with no special-casing. A number past the
+/// local buffers reads world buffer 0 ([`buffer_number`]).
 pub fn buffer_at<'a>(
     buffers: &'a BufferTable,
     local: &'a LocalBufs<'_>,
     index: usize,
 ) -> Option<BufView<'a>> {
-    let capacity = buffers.capacity();
-    if index >= capacity {
-        local.view(index - capacity)
-    } else {
-        buffers.get(index).map(|buffer| buffer.view())
+    buffer_lookup(buffers, local, buffer_number(buffers, local, index))
+}
+
+/// [`buffer_at`] without the fallback to buffer 0: a number past the local buffers finds none, as
+/// `FFTBase_Ctor`, `ConvGetBuffer` and `TGrains`' `GRAIN_BUF` look one up.
+pub fn buffer_lookup<'a>(
+    buffers: &'a BufferTable,
+    local: &'a LocalBufs<'_>,
+    index: usize,
+) -> Option<BufView<'a>> {
+    match index.checked_sub(buffers.capacity()) {
+        Some(i) => local.view(i),
+        None => buffers.get(index).map(|buffer| buffer.view()),
     }
 }
 
@@ -188,18 +204,27 @@ pub fn buffer_at_mut<'a>(
     local: &'a mut LocalBufs<'_>,
     index: usize,
 ) -> Option<BufViewMut<'a>> {
-    let capacity = buffers.capacity();
-    if index >= capacity {
-        local.view_mut(index - capacity)
-    } else {
-        buffers.get_mut(index).map(|buffer| buffer.view_mut())
+    let index = buffer_number(buffers, local, index);
+    buffer_lookup_mut(buffers, local, index)
+}
+
+/// [`buffer_at_mut`] without the fallback to buffer 0, as [`buffer_lookup`].
+pub fn buffer_lookup_mut<'a>(
+    buffers: &'a mut BufferTable,
+    local: &'a mut LocalBufs<'_>,
+    index: usize,
+) -> Option<BufViewMut<'a>> {
+    match index.checked_sub(buffers.capacity()) {
+        Some(i) => local.view_mut(i),
+        None => buffers.get_mut(index).map(|buffer| buffer.view_mut()),
     }
 }
 
 /// Buffer `a` mutably and buffer `b` immutably as disjoint borrows, for a two-buffer spectral op (a
-/// `PV_*` unit reading `b` while rewriting `a`). `None` unless `a != b` and both resolve. Each side
-/// resolves independently - world table or graph-local per [`buffer_at`] - so a chain may pair a
-/// world buffer with a `LocalBuf` in either role.
+/// `PV_*` unit reading `b` while rewriting `a`). `None` unless both resolve, to different buffers.
+/// Each side resolves independently - world table or graph-local per [`buffer_at`] - so a chain may
+/// pair a world buffer with a `LocalBuf` in either role, and a number past the local buffers is
+/// buffer 0.
 pub fn buffer_pair_mut<'a>(
     buffers: &'a mut BufferTable,
     local: &'a mut LocalBufs<'_>,
@@ -207,6 +232,10 @@ pub fn buffer_pair_mut<'a>(
     b: usize,
 ) -> Option<(BufViewMut<'a>, BufView<'a>)> {
     let capacity = buffers.capacity();
+    let (a, b) = (
+        buffer_number(buffers, local, a),
+        buffer_number(buffers, local, b),
+    );
     match (a < capacity, b < capacity) {
         (true, true) => buffers
             .pair_mut(a, b)
