@@ -353,7 +353,8 @@ fn amplitude_kr_consumes_the_whole_audio_block() {
     let (mut controller, _nrt, mut world) = engine(opts());
     // Amplitude.kr over a full-scale 440 Hz sine: the follower must consume every audio sample
     // (scsynth's atok), not just each block's first - which for a sine near a zero crossing
-    // would leave the follower far below the peak.
+    // would leave the follower far below the peak. Its times use the control rate (as scsynth's
+    // `SAMPLERATE`) per audio sample, so a 1 s release falls about 0.3% a sample.
     controller.add_synthdef(SynthDef {
         name: "amp".to_string(),
         params: vec![],
@@ -370,7 +371,7 @@ fn amplitude_kr_consumes_the_whole_audio_block() {
                 vec![
                     InputRef::Unit { unit: 0, output: 0 },
                     InputRef::Constant(0.01),
-                    InputRef::Constant(0.01),
+                    InputRef::Constant(1.0),
                 ],
                 1,
             ),

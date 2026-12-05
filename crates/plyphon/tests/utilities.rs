@@ -253,3 +253,48 @@ fn amplitude_follows_the_envelope() {
         "expected the follower to track ~0.5, got {mean}"
     );
 }
+
+/// `Amplitude.ar`/`.kr(DC.ar(x), 0.01, 0.1)` with `x` 0, then 1, then -0.25: samples 0, 1 and 63 of
+/// each block at audio rate, then each block at control rate, which steps over every audio sample
+/// with control-rate coefficients (compiled scsynth's bits).
+#[rustfmt::skip]
+const AMPLITUDE: [u32; 12] = [
+    0x00000000, 0x00000000, 0x00000000, 0x3b9cd000, 0x3c1c7000, 0x3e8759ba, 0x3e8758d3, 0x3e8757ec,
+    0x3e8720d6, 0x00000000, 0x3f7fffff, 0x3eb5d3a6,
+];
+
+#[test]
+fn amplitude_matches_scsynth_on_a_step() {
+    let (u, c) = (
+        |unit| InputRef::Unit { unit, output: 0 },
+        InputRef::Constant,
+    );
+    let amp = |rate| UnitSpec::new("Amplitude", rate, vec![u(0), c(0.01), c(0.1)], 1);
+    let dc = |input| unit("DC", vec![input], 1);
+    let out = unit("Out", vec![c(0.0), u(1), u(3)], 0);
+    let units = vec![
+        dc(InputRef::Param(0)),
+        amp(Rate::Audio),
+        amp(Rate::Control),
+        dc(u(2)),
+        out,
+    ];
+    let (mut controller, _nrt, mut world) = engine(Options::default());
+    let params = vec![Param::control("x", 0.0)];
+    controller.add_synthdef(SynthDef {
+        name: "test".to_string(),
+        params,
+        units,
+    });
+    let node = controller
+        .synth_new("test", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let (mut ar, mut kr) = (vec![], vec![]);
+    for x in [0.0, 1.0, -0.25] {
+        controller.set_control(node, 0, x).unwrap();
+        let block = render(&mut world, 64, 2);
+        ar.extend([0, 1, 63].map(|i| block[2 * i].to_bits()));
+        kr.push(block[1].to_bits());
+    }
+    assert_eq!([ar, kr].concat(), AMPLITUDE);
+}
