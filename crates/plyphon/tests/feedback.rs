@@ -2,7 +2,7 @@
 //! coef*LocalIn`, fed back via `LocalOut`, decays by `coef` each block once the injection stops.
 
 use plyphon::{
-    AddAction, BuildError, InputRef, Options, ROOT_GROUP_ID, Rate, RateInfo, SynthDef,
+    AddAction, BuildError, InputRef, Options, Param, ROOT_GROUP_ID, Rate, RateInfo, SynthDef,
     UnitRegistry, UnitSpec, World, engine,
 };
 
@@ -355,6 +355,31 @@ fn in_feedback_reads_last_block_unless_it_read_it_then() {
             firsts.push(one(&mut world));
         }
         assert_eq!(firsts, [0.0, 0.8, 0.8, 0.0, 0.8, 0.0]);
+    }
+}
+
+#[test]
+fn in_keeps_its_last_bus_for_a_bus_number_off_the_bus() {
+    // As compiled scsynth: bus -1 leaves `In`/`InFeedback` reading bus 1, and bus 200 reads as
+    // silence since the channel it names is past the last bus. NaN converts to x86's `INT_MIN`,
+    // which keeps the window and passes the bus guard.
+    for reader in ["In", "InFeedback"] {
+        let (mut controller, _nrt, mut world) = private_bus_engine();
+        let mut read = reader_def("read", reader, 0.0);
+        read.params.push(Param::control("bus", 1.0));
+        read.units[0].inputs[0] = InputRef::Param(0);
+        controller.add_synthdef(read);
+        controller.add_synthdef(writer_def("write", 0.5, 1.0));
+        let [_, r] = ["write", "read"].map(|def| {
+            controller
+                .synth_new(def, ROOT_GROUP_ID, AddAction::Tail)
+                .unwrap()
+        });
+        let firsts = [1.0, -1.0, 200.0, f32::NAN].map(|bus| {
+            controller.set_control(r, 0, bus).unwrap();
+            one(&mut world)
+        });
+        assert_eq!(firsts, [0.5, 0.5, 0.0, 0.5], "{reader}");
     }
 }
 

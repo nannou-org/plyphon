@@ -555,9 +555,11 @@ fn set_exp_vec(out: &mut [f32], start: f32, curve: f32) {
     }
 }
 
-/// A C `(int)` cast as x86-64 `cvttsd2si` computes it: truncation, or `INT_MIN` for NaN and for
-/// values outside the `i32` range (Rust's `as` saturates instead).
-fn cvtt(x: f64) -> i32 {
+/// A C `(int)` cast of a float or double as x86-64's `cvttss2si`/`cvttsd2si` computes it:
+/// truncation, or `INT_MIN` for NaN and for values outside the `i32` range (Rust's `as` saturates
+/// instead).
+pub(crate) fn cvtt(x: impl Into<f64>) -> i32 {
+    let x = x.into();
     if x > -2_147_483_649.0 && x < 2_147_483_648.0 {
         x as i32
     } else {
