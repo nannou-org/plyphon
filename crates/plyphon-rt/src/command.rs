@@ -641,6 +641,8 @@ pub enum Reply {
         index: i32,
         /// Its current value.
         value: f32,
+        /// The bus it reads instead, if mapped, and whether that is an audio bus.
+        map: Option<(u32, bool)>,
     },
     /// Terminates a tree body stream.
     QueryTreeEnd,

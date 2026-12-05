@@ -1068,6 +1068,7 @@ impl NodeTree {
                 out.push(Reply::QueryTreeControl {
                     index: p as i32,
                     value: graph.control_value(pool, p).unwrap_or(0.0),
+                    map: graph.control_map(pool, p),
                 });
             }
         }

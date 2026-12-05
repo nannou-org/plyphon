@@ -2160,7 +2160,7 @@ impl OscDispatcher {
                     *last_def = Some(name);
                     false
                 }
-                Reply::QueryTreeControl { index, value } => {
+                Reply::QueryTreeControl { index, value, map } => {
                     let token = last_def
                         .as_deref()
                         .and_then(|d| controller.synthdef(d))
@@ -2168,7 +2168,16 @@ impl OscDispatcher {
                         .map(|p| OscType::String(p.name.clone()))
                         .unwrap_or(OscType::Int(index));
                     args.push(token);
-                    args.push(OscType::Float(value));
+                    // A mapped control reports its bus, `snprintf`ed into scsynth's 10-byte buffer
+                    // (SC_Group.cpp:339-356).
+                    args.push(match map {
+                        Some((bus, audio)) => {
+                            let mut text = alloc::format!("{}{bus}", if audio { 'a' } else { 'c' });
+                            text.truncate(9);
+                            OscType::String(text)
+                        }
+                        None => OscType::Float(value),
+                    });
                     false
                 }
                 Reply::QueryTreeEnd => {

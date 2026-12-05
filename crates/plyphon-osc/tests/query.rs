@@ -572,6 +572,13 @@ fn g_query_tree_streams_the_subtree() {
             OscType::Float(440.0),
         ]
     );
+
+    // A mapped control reports its bus instead of its value.
+    controller.map_control_audio(1000, 0, Some(100)).unwrap();
+    let msg = osc("/g_queryTree", vec![OscType::Int(2000), OscType::Int(1)]);
+    let replies = query(&mut d, &mut controller, &mut nrt, &mut world, &msg);
+    let tree = find(&replies, "/g_queryTree.reply").expect("/g_queryTree.reply mapped");
+    assert_eq!(tree.args.last(), Some(&OscType::String("a100".to_string())));
 }
 
 #[test]
