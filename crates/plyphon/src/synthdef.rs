@@ -58,6 +58,9 @@ pub struct Param {
     /// `Some(lagTime)` for a `LagControl`: its value is smoothed by a one-pole that decays to within
     /// 0.1% of a new target over `lagTime` seconds (one step per control block). `None` otherwise.
     pub lag: Option<f32>,
+    /// This parameter's output index on its control UGen, `0` for a UGen of its own. A multi-output
+    /// `AudioControl` forgets which buses it read when the map of its output 0 changes.
+    pub channel: u32,
 }
 
 impl Param {
@@ -69,6 +72,7 @@ impl Param {
             rate: Rate::Control,
             is_trig: false,
             lag: None,
+            channel: 0,
         }
     }
 
@@ -81,6 +85,7 @@ impl Param {
             rate: Rate::Audio,
             is_trig: false,
             lag: None,
+            channel: 0,
         }
     }
 
@@ -92,6 +97,7 @@ impl Param {
             rate: Rate::Control,
             is_trig: true,
             lag: None,
+            channel: 0,
         }
     }
 
@@ -103,6 +109,7 @@ impl Param {
             rate: Rate::Control,
             is_trig: false,
             lag: Some(lag),
+            channel: 0,
         }
     }
 }
@@ -307,6 +314,7 @@ impl SynthDef {
                 param_source.push(InputSource::Audio(wire));
                 audio_params.push(AudioParam {
                     param: p as u32,
+                    head: (p as u32).saturating_sub(param.channel),
                     value_slot,
                     wire,
                 });

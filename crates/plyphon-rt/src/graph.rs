@@ -360,20 +360,22 @@ impl Graph {
             for (ap, st) in def.audio_params().iter().zip(audio_state.iter_mut()) {
                 let dst = &mut audio[ap.wire as usize * bs..][..bs];
                 let map = maps.get(ap.param);
+                // A new map of the `AudioControl`'s output 0 clears the used mark of every output.
+                let watched = maps.get(ap.head);
                 // The constructor starts the ramp at the mapped value, and its one-sample calc steps
                 // it by nothing (so an infinite value becomes NaN).
                 if first {
                     st.prev_val = maps.read(block.buses, ctrl, ap.param, ap.value_slot);
                     st.used = 0;
-                    st.prev_bus = map;
+                    st.prev_bus = watched;
                     if num_ticks == 1 && map[0] != u32::MAX {
                         let next = unit::control_in(block.buses, map[0] as usize);
                         st.prev_val += (next - st.prev_val) * block.audio.slope_factor as f32;
                     }
                 }
-                if st.prev_bus != map {
+                if st.prev_bus != watched {
                     st.used = 0;
-                    st.prev_bus = map;
+                    st.prev_bus = watched;
                 }
                 match map {
                     [u32::MAX, u32::MAX] => dst.fill(ctrl[ap.value_slot as usize]),

@@ -83,6 +83,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
     let mut param_rate: HashMap<u32, Rate> = HashMap::new();
     let mut param_trig: HashSet<u32> = HashSet::new();
     let mut param_lag: HashMap<u32, f32> = HashMap::new();
+    let mut param_channel: HashMap<u32, u32> = HashMap::new();
     let mut remap: Vec<Option<u32>> = vec![None; def.ugens.len()];
     let mut next = 0u32;
     for (i, ugen) in def.ugens.iter().enumerate() {
@@ -92,6 +93,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
                 if param >= 0 {
                     param_of.insert((i as u32, output as u32), param as u32);
                     param_rate.insert(param as u32, rate(out_rate));
+                    param_channel.insert(param as u32, output as u32);
                     if ugen.name == "TrigControl" {
                         param_trig.insert(param as u32);
                     }
@@ -124,6 +126,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
                 .unwrap_or(Rate::Control),
             is_trig: param_trig.contains(&(i as u32)),
             lag: param_lag.get(&(i as u32)).copied(),
+            channel: param_channel.get(&(i as u32)).copied().unwrap_or(0),
         })
         .collect();
     for named in &def.param_names {
