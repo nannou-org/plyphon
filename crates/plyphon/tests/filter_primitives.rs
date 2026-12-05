@@ -525,3 +525,21 @@ fn slew_limits_the_rate_of_change() {
         "Slew should throttle the amplitude, peak {peak}"
     );
 }
+
+/// `HPZ1.kr(Line.kr(0, 750, 1))`: a control-rate filter reads a control-rate input once per block,
+/// as in the `HPZ1.kr(A2K.kr(trigger))` Oceanode samplers detect triggers with, so a line rising by
+/// 1 a block reads as 0.5 (scsynth's `HPZ1_next` for one sample).
+#[test]
+fn hpz1_kr_reads_a_control_rate_input() {
+    let line = [0.0, 750.0, 1.0, 0.0].map(InputRef::Constant).to_vec();
+    let unit =
+        |name, rate, unit| UnitSpec::new(name, rate, vec![InputRef::Unit { unit, output: 0 }], 1);
+    let (hpz1, dc) = (unit("HPZ1", Rate::Control, 0), unit("DC", Rate::Audio, 1));
+    let units = vec![
+        UnitSpec::new("Line", Rate::Control, line, 1),
+        hpz1,
+        dc,
+        out(2),
+    ];
+    assert!(run(units).iter().all(|&s| s == 0.5));
+}

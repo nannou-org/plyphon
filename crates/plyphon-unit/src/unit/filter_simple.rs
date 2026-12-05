@@ -5,7 +5,8 @@
 //! These carry only a sample or two of history and either fixed coefficients (the `*Z*` FIR
 //! filters), none at all (the unit delays, `Slope` and `Flip`), or a two-pole allpass (`APF`). The
 //! FIR filters and `Slope`/`Slew` seed their history from the current input in [`Unit::init`],
-//! matching scsynth's constructors. Feedback state (`APF`) is `f64`, flushed with `zap`.
+//! matching scsynth's constructors. Feedback state (`APF`) is `f64`, flushed with `zap`. Each reads
+//! its input as scsynth's `ZIN(0)` does, so at control rate it filters a control-rate input.
 
 use core::f64::consts::TAU;
 
@@ -34,7 +35,7 @@ impl Unit for LPZ1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (0.5 * (x0 + x1)) as f32;
             x1 = x0;
@@ -59,7 +60,7 @@ impl Unit for HPZ1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (0.5 * (x0 - x1)) as f32;
             x1 = x0;
@@ -85,7 +86,7 @@ impl Unit for Slope {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let sr = ctx.own.sample_rate;
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (sr * (x0 - x1)) as f32;
             x1 = x0;
@@ -115,7 +116,7 @@ macro_rules! fir2 {
 
             fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
                 let (mut $x1, mut $x2) = (self.x1, self.x2);
-                for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+                for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
                     let $x0 = x as f64;
                     *o = ($body) as f32;
                     $x2 = $x1;
@@ -216,7 +217,7 @@ impl Unit for Delay1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             *o = x1 as f32;
             x1 = x as f64;
         }
@@ -265,7 +266,7 @@ impl Unit for Delay2 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let (mut x1, mut x2) = (self.x1, self.x2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             *o = x2 as f32;
             x2 = x1;
             x1 = x as f64;
@@ -313,7 +314,7 @@ impl Unit for Slew {
         let upf = ctx.ins.control(Self::UP) as f64 * sample_dur;
         let dnf = -(ctx.ins.control(Self::DN) as f64) * sample_dur;
         let mut level = self.level;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let slope = x as f64 - level;
             level += slope.min(upf).max(dnf); // clip(slope, dnf, upf)
             *o = level as f32;
@@ -364,7 +365,7 @@ impl Unit for APF {
         let (b1, b2) = (self.b1, self.b2);
         let (mut y1, mut y2) = (self.y1, self.y2);
         let (mut x1, mut x2) = (self.x1, self.x2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             let y0 = x0 + b1 * (y1 - x1) + b2 * (y2 - x2);
             *o = y0 as f32;
