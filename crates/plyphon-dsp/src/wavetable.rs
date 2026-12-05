@@ -13,6 +13,9 @@ use crate::math;
 /// Number of samples in one cycle of the sine table (matching scsynth's default).
 pub const SINE_SIZE: usize = 16384;
 
+/// scsynth's `kSineSize`, the length of its `gSine` table.
+pub const SC_SINE_SIZE: usize = 8192;
+
 /// The wavetables shared by oscillator units.
 ///
 /// Tables carry one guard sample (a copy of index 0) past the end so linear interpolation can read
@@ -21,6 +24,9 @@ pub const SINE_SIZE: usize = 16384;
 pub struct Wavetables {
     /// One cycle of a sine, `SINE_SIZE + 1` samples (`sine[i] == sin(TAU * i / SINE_SIZE)`).
     sine: Vec<f32>,
+    /// scsynth's `gSine` (`ft->mSine`): one cycle in `SC_SINE_SIZE + 1` samples, `(float)sin(i *
+    /// (twopi / kSineSize))`.
+    sc_sine: Vec<f32>,
 }
 
 impl Wavetables {
@@ -31,12 +37,21 @@ impl Wavetables {
             let phase = (i as f64) / (SINE_SIZE as f64) * TAU;
             sine.push(math::sin(phase) as f32);
         }
-        Wavetables { sine }
+        let step = TAU / SC_SINE_SIZE as f64;
+        let sc_sine = (0..=SC_SINE_SIZE)
+            .map(|i| math::sin(i as f64 * step) as f32)
+            .collect();
+        Wavetables { sine, sc_sine }
     }
 
     /// One cycle of a sine with a trailing guard sample (`SINE_SIZE + 1` samples).
     pub fn sine(&self) -> &[f32] {
         &self.sine
+    }
+
+    /// scsynth's `gSine`, one cycle in `SC_SINE_SIZE + 1` samples, as the pan units look it up.
+    pub fn sc_sine(&self) -> &[f32] {
+        &self.sc_sine
     }
 }
 

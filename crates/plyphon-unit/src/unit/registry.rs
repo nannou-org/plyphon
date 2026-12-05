@@ -127,8 +127,8 @@ use crate::unit::out::{OffsetOutCtor, OutCtor, ReplaceOutCtor, XOutCtor};
 #[cfg(feature = "fft")]
 use crate::unit::pack_fft::PackFftCtor;
 use crate::unit::pan::{
-    Balance2Ctor, BiPanB2Ctor, DecodeB2Ctor, LinPan2Ctor, LinXFade2Ctor, Pan2Ctor, Pan4Ctor,
-    PanAzCtor, PanB2Ctor, PanBCtor, Rotate2Ctor, XFade2Ctor,
+    BiPanB2Ctor, DecodeB2Ctor, LinXFade2Ctor, Pan4Ctor, PanAzCtor, PanB2Ctor, PanBCtor,
+    Rotate2Ctor, StereoKind, StereoPanCtor,
 };
 #[cfg(feature = "fft")]
 use crate::unit::part_conv::PartConvCtor;
@@ -576,10 +576,10 @@ impl UnitRegistry {
         registry.register("GrainBuf", Box::new(GrainBufCtor));
         registry.register("TGrains", Box::new(TGrainsCtor));
         registry.register("Warp1", Box::new(Warp1Ctor));
-        registry.register("Pan2", Box::new(Pan2Ctor));
-        registry.register("LinPan2", Box::new(LinPan2Ctor));
-        registry.register("Balance2", Box::new(Balance2Ctor));
-        registry.register("XFade2", Box::new(XFade2Ctor));
+        registry.register("Pan2", Box::new(StereoPanCtor(StereoKind::Pan2)));
+        registry.register("LinPan2", Box::new(StereoPanCtor(StereoKind::LinPan2)));
+        registry.register("Balance2", Box::new(StereoPanCtor(StereoKind::Balance2)));
+        registry.register("XFade2", Box::new(StereoPanCtor(StereoKind::XFade2)));
         registry.register("LinXFade2", Box::new(LinXFade2Ctor));
         registry.register("Rotate2", Box::new(Rotate2Ctor));
         // Multichannel / ambisonic panners.

@@ -256,7 +256,7 @@ pub use local_io::{LocalIn, LocalOut};
 pub use node_ctl::{Done, Free, Pause, SelfTrig, WhenDone};
 pub use noise::WhiteNoise;
 pub use out::{OffsetOut, Out};
-pub use pan::Pan2;
+pub use pan::StereoPan;
 pub use play_buf::PlayBuf;
 #[cfg(feature = "fft")]
 pub use pv_mag_mul::PvMagMul;
