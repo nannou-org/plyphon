@@ -69,9 +69,9 @@ impl Demand {
         }
     }
 
-    /// Demand the next value from each source into `prev_out` (rising `trig`). An exhausted source
-    /// (`NaN`) keeps its previous value.
-    fn pull_all(&mut self, ctx: &mut ProcessCtx<'_>) {
+    /// Demand the next value from each source into `prev_out` (rising `trig`) for the 1-based sample
+    /// `offset`. An exhausted source (`NaN`) keeps its previous value.
+    fn pull_all(&mut self, ctx: &mut ProcessCtx<'_>, offset: usize) {
         let mut world = DemandWorld {
             buffers: &mut *ctx.buffers,
             local_bufs: &mut ctx.local_bufs,
@@ -87,6 +87,7 @@ impl Demand {
                 &mut ctx.demand,
                 &mut world,
                 Self::FIRST_SOURCE + k,
+                offset,
             );
             if !x.is_nan() {
                 self.prev_out[k] = x;
@@ -112,7 +113,7 @@ impl Unit for Demand {
                     self.reset_sources(ctx);
                 }
                 if trig > 0.0 && self.prev_trig <= 0.0 {
-                    self.pull_all(ctx);
+                    self.pull_all(ctx, i + 1);
                 }
                 for k in 0..n {
                     ctx.outs.audio(k)[i] = self.prev_out[k];
@@ -127,7 +128,7 @@ impl Unit for Demand {
                 self.reset_sources(ctx);
             }
             if trig > 0.0 && self.prev_trig <= 0.0 {
-                self.pull_all(ctx);
+                self.pull_all(ctx, 1);
             }
             for k in 0..n {
                 *ctx.outs.control(k) = self.prev_out[k];

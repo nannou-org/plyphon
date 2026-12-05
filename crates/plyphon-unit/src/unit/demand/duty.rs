@@ -58,7 +58,7 @@ fn reset_stage(
             demand_reset(ins, demand, world, level);
             demand_reset(ins, demand, world, dur);
             *count = 0.0;
-            *prev_reset += demand_next(ins, demand, world, reset) * sr;
+            *prev_reset += demand_next(ins, demand, world, reset, frame + 1) * sr;
         } else {
             *prev_reset -= 1.0;
         }
@@ -89,7 +89,7 @@ fn initial_reset(
     frame_rate: f64,
 ) -> f32 {
     if mode == RESET_DEMAND {
-        (demand_next(ins, demand, world, reset) as f64 * frame_rate) as f32
+        (demand_next(ins, demand, world, reset, 1) as f64 * frame_rate) as f32
     } else {
         0.0
     }
@@ -138,10 +138,11 @@ impl Duty {
     const LEVEL: usize = 3;
 
     /// Demand the next duration (in frames) and level when the count elapses, as scsynth's
-    /// `count = DEMANDINPUT_A(duty_dur) * sr + count`. scsynth calls DoneAction for each exhausted
+    /// `count = DEMANDINPUT_A(duty_dur, offset) * sr + count`. scsynth calls DoneAction for each exhausted
     /// source, including when both run out together.
     fn refill(
         &mut self,
+        offset: usize,
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
@@ -151,7 +152,7 @@ impl Duty {
         // An exhausted dur stream poisons the count: `count <= 0` is never true again, so the unit
         // freezes on its held level and `doneAction` fires exactly once. Only a reset (`count = 0`)
         // revives it.
-        self.count += demand_next(ins, demand, world, Self::DUR) * sr;
+        self.count += demand_next(ins, demand, world, Self::DUR, offset) * sr;
         if self.count.is_nan() {
             ops.done(
                 world.node_id,
@@ -159,7 +160,7 @@ impl Duty {
             );
         }
         // The level is still pulled (and output) on the exhausting refill, as in scsynth.
-        let level = demand_next(ins, demand, world, Self::LEVEL);
+        let level = demand_next(ins, demand, world, Self::LEVEL, offset);
         if level.is_nan() {
             // An exhausted level stream holds the previous value and *also* fires `doneAction`
             // (scsynth's `if (sc_isnan(x)) { x = prevout; DoneAction(...); }`).
@@ -194,7 +195,7 @@ impl Duty {
             sr,
         );
         if self.count <= 0.0 {
-            self.refill(ins, demand, world, sr, ops);
+            self.refill(frame + 1, ins, demand, world, sr, ops);
         }
         self.count -= 1.0;
         self.level
@@ -225,9 +226,9 @@ impl Unit for Duty {
             Self::RESET,
             frame_rate,
         );
-        let dur = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::DUR);
+        let dur = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::DUR, 1);
         self.count = (dur as f64 * frame_rate) as f32;
-        self.level = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::LEVEL);
+        self.level = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::LEVEL, 1);
         *ctx.outs.control(0) = self.level;
         DoneAction::Nothing
     }
@@ -325,6 +326,7 @@ impl TDuty {
     /// one-frame impulse. An exhausted duration requests the done action.
     fn fire(
         &mut self,
+        offset: usize,
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
@@ -335,14 +337,14 @@ impl TDuty {
         // (emitting `0`) after firing `doneAction` once; a reset revives it. Unlike `Duty`,
         // scsynth's `TDuty_Ctor` polls nothing up front, so the very first boundary fires
         // `doneAction` too.
-        self.count += demand_next(ins, demand, world, Self::DUR) * sr;
+        self.count += demand_next(ins, demand, world, Self::DUR, offset) * sr;
         if self.count.is_nan() {
             ops.done(
                 world.node_id,
                 DoneAction::from_code(ins.control(Self::DONE)),
             );
         }
-        let level = demand_next(ins, demand, world, Self::LEVEL);
+        let level = demand_next(ins, demand, world, Self::LEVEL, offset);
         if level.is_nan() { 0.0 } else { level }
     }
 
@@ -368,7 +370,7 @@ impl TDuty {
             sr,
         );
         let out = if self.count <= 0.0 {
-            self.fire(ins, demand, world, sr, ops)
+            self.fire(frame + 1, ins, demand, world, sr, ops)
         } else {
             0.0
         };
@@ -402,7 +404,7 @@ impl Unit for TDuty {
             frame_rate,
         );
         if self.gap_first != 0 {
-            let dur = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::DUR);
+            let dur = demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::DUR, 1);
             self.count = (dur as f64 * frame_rate) as f32;
         }
         DoneAction::Nothing

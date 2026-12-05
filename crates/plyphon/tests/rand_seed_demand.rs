@@ -65,3 +65,11 @@ fn rand_seed_pulls_a_demand_rate_seed() {
     assert_eq!(demand, constant);
     assert_ne!(demand, zero);
 }
+
+#[test]
+fn rand_seed_casts_a_seed_as_x86_does() {
+    // x86's `(int)` gives `INT_MIN` for a NaN seed or one past `i32` (NoiseUGens.cpp:751).
+    let min = seeded_noise(c(-2_147_483_648.0), vec![]);
+    assert_eq!(seeded_noise(c(3e9), vec![]), min);
+    assert_eq!(seeded_noise(c(f32::NAN), vec![]), min);
+}

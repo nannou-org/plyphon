@@ -632,7 +632,7 @@ impl SynthDef {
         // in demand-plan order: the order the demand pull's arena split relies on.
         let demand_state_slots: Vec<(usize, usize)> = demand_built
             .iter()
-            .map(|b| (b.size, b.align))
+            .map(|b| (b.size + 4, b.align))
             .chain(demand_built.iter().map(|b| (b.aux_bytes, b.aux_align)))
             .collect();
         // Per-calc-unit auxiliary memory (delay lines), in calc order - parallel to `state_slots`.
