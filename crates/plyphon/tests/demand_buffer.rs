@@ -7,7 +7,7 @@
 //! confirmed by reading the buffer back through `PlayBuf`.
 
 use plyphon::{
-    AddAction, Buffer, InputRef, NodeMsgKind, Nrt, Options, ROOT_GROUP_ID, Rate, SynthDef,
+    AddAction, Buffer, InputRef, NodeMsgKind, Nrt, Options, Param, ROOT_GROUP_ID, Rate, SynthDef,
     UnitSpec, World, engine,
 };
 
@@ -143,8 +143,8 @@ fn start(def: SynthDef) -> (plyphon::Controller, Nrt, World, i32) {
 
 #[test]
 fn dbufrd_reads_a_prefilled_buffer_and_loops() {
-    // Buffer [10, 20, 30, 40]; Dbufrd(buf, phase: Dseries(inf, 0, 1), loop: 1) reads 10, 20, 30, 40,
-    // then wraps to 10, 20. Proves the demand-rate read reach plus sc_loop wrapping.
+    // A two-channel buffer whose channel 0 is [10, 20, 30, 40]; Dbufrd(buf, phase: Dseries(inf, 0,
+    // 1), loop: 1) reads channel 0 of each frame, 10, 20, 30, 40, then wraps to 10, 20, as scsynth.
     let phase = dseries(f32::INFINITY, 0.0, 1.0);
     let dbufrd = UnitSpec::new(
         "Dbufrd",
@@ -167,8 +167,8 @@ fn dbufrd_reads_a_prefilled_buffer_and_loops() {
         .buffer_set(
             0,
             Box::new(Buffer::from_interleaved(
-                vec![10.0, 20.0, 30.0, 40.0],
-                1,
+                vec![10.0, -1.0, 20.0, -2.0, 30.0, -3.0, 40.0, -4.0],
+                2,
                 SR,
             )),
         )
@@ -186,6 +186,32 @@ fn dbufrd_reads_a_prefilled_buffer_and_loops() {
         let g = segment(&out, k);
         assert!(approx(g, e), "segment {k}: expected {e}, got {g}");
     }
+}
+
+/// A reset of `Dbufrd` whose `bufnum` source last output `NaN` stops there, leaving `phase` alone
+/// (DemandUGens.cpp:2161-2167, 2236-2260). So after `Duty`'s reset the read goes on at frame 3, 40,
+/// where a reset phase would read 10 (by hand from scsynth).
+#[test]
+fn dbufrd_reset_after_an_exhausted_bufnum_keeps_its_phase() {
+    let k = InputRef::Constant;
+    let u = |unit| InputRef::Unit { unit, output: 0 };
+    let bufnum = UnitSpec::new("Dseq", Rate::Demand, vec![k(3.0), k(0.0)], 1);
+    let dbufrd = UnitSpec::new("Dbufrd", Rate::Demand, vec![u(0), u(1), k(1.0)], 1);
+    let units = vec![bufnum, dseries(f32::INFINITY, 0.0, 1.0), dbufrd];
+    let mut def = drive_with_duty("rs", units, 2);
+    def.params = vec![Param::control("reset", 0.0)];
+    def.units[3].inputs[1] = InputRef::Param(0);
+    let (mut controller, _nrt, mut world, node) = start(def);
+    let buffer = Buffer::from_interleaved(vec![10.0, 20.0, 30.0, 40.0], 1, SR);
+    controller.buffer_set(0, Box::new(buffer)).unwrap();
+    let mut block = [0.0f32; 64];
+    let mut next = |world: &mut World| {
+        world.fill(&mut block, 1);
+        block[63]
+    };
+    let held = [0; 6].map(|_| next(&mut world));
+    controller.set_control(node, 0, 1.0).unwrap();
+    assert_eq!((held[5], next(&mut world)), (30.0, 40.0));
 }
 
 #[test]
