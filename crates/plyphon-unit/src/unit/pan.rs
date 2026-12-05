@@ -2,29 +2,21 @@
 //! `XFade2`, `LinXFade2`, `Rotate2`, the quad `Pan4`, the `numChans`-around-a-ring `PanAz`, and the
 //! first-order-ambisonic `PanB`/`PanB2`/`BiPanB2` encoders and `DecodeB2` decoder (`PanUGens.cpp`).
 //!
-//! `Pan2`, `LinPan2`, `Balance2`, `XFade2` and `LinXFade2` follow scsynth line for line: its sine
-//! table and its gain ramps across a block whose controls changed. The others still use a direct
-//! cos/sin law with the controls read once per block; the ambisonic units encode to / decode from
-//! B-format (`W`, `X`, `Y`, and `Z`) via the `sin`/`cos` of the azimuth (and elevation).
+//! All follow scsynth line for line: its sine-table gains, the gain ramps across a block whose
+//! controls changed, and nova-simd's four-lane ramps where its x86-64 build uses them.
 //!
 //! Line references are to `PanUGens.cpp` at SuperCollider commit ad64eee.
 
-use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+use core::f32::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, Outputs, ProcessCtx, Unit, unit_spec};
+use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec, unit_spec_aux};
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
-
-/// Equal-power `(left, right)` gains for `pos` in `[-1, 1]`, scaled by `level`: `pos = -1` is hard
-/// left, `pos = +1` hard right (scsynth's sine-table pan law).
-fn equal_power(pos: f32, level: f32) -> (f32, f32) {
-    let angle = (pos.clamp(-1.0, 1.0) + 1.0) * FRAC_PI_4;
-    (math::cos(angle) * level, math::sin(angle) * level)
-}
 
 /// Which two-channel unit a [`StereoPan`] is.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -40,42 +32,56 @@ pub enum StereoKind {
     XFade2,
 }
 
-/// The gains scsynth's `*_next_ak` applies over `len` samples from each `(gain, slope)` pair:
-/// nova-simd's four lanes (`set_slope`, stepped by four slopes) when `len` is a multiple of 16, as
-/// scsynth's x86-64 build runs, else `gain += slope` per sample.
-fn ramp(len: usize, left: (f32, f32), right: (f32, f32), mut f: impl FnMut(usize, f32, f32)) {
-    if !len.is_multiple_of(16) {
-        let ((mut l, ls), (mut r, rs)) = (left, right);
+/// The gains a calc applies over `len` samples from each `(gain, slope)` pair: nova-simd's four
+/// lanes (`set_slope`, stepped by four slopes) when `nova`, else `gain += slope` per sample. Returns
+/// the gains the per-sample loop ends on.
+///
+/// scsynth's x86-64 build picks a nova-simd calc for a block that is a multiple of 16, and its
+/// constructors run the scalar calc.
+fn ramp<const N: usize>(
+    len: usize,
+    nova: bool,
+    pairs: [(f32, f32); N],
+    mut f: impl FnMut(usize, [f32; N]),
+) -> [f32; N] {
+    let mut gains = pairs.map(|(gain, _)| gain);
+    if !nova {
         for i in 0..len {
-            f(i, l, r);
-            (l, r) = (l + ls, r + rs);
+            f(i, gains);
+            for (gain, (_, slope)) in gains.iter_mut().zip(pairs) {
+                *gain += slope;
+            }
         }
-        return;
+        return gains;
     }
-    let lanes = |(gain, slope): (f32, f32)| {
+    let mut lanes = pairs.map(|(gain, slope)| {
         let slope2 = slope + slope;
-        let step = slope2 + slope2;
-        (
-            [gain, gain + slope, gain + slope2, gain + slope2 + slope],
-            step,
-        )
-    };
-    let ((mut l, ls), (mut r, rs)) = (lanes(left), lanes(right));
+        [gain, gain + slope, gain + slope2, gain + slope2 + slope]
+    });
+    let steps = pairs.map(|(_, slope)| (slope + slope) + (slope + slope));
     for group in 0..len / 4 {
         for k in 0..4 {
-            f(4 * group + k, l[k], r[k]);
+            f(4 * group + k, lanes.map(|lane| lane[k]));
         }
-        (l, r) = (l.map(|g| g + ls), r.map(|g| g + rs));
+        for (lane, step) in lanes.iter_mut().zip(steps) {
+            *lane = lane.map(|gain| gain + step);
+        }
     }
+    lanes.map(|lane| lane[0])
 }
 
-/// C's `(int32)x` as x86's `cvttss2si` computes it. The cast is UB in C++ for NaN or `x` outside
-/// `i32`; plyphon follows x86, which gives `i32::MIN`, so an overflowing `pos` pans hard left.
-fn int32(x: f32) -> i32 {
-    if x.is_nan() || x >= 2_147_483_648.0 {
-        i32::MIN
+/// `(gain, CALCSLOPE(next, gain))` pairs for [`ramp`], `factor` being the float `mSlopeFactor`.
+fn slopes<const N: usize>(gains: [f32; N], next: [f32; N], factor: f32) -> [(f32, f32); N] {
+    core::array::from_fn(|k| (gains[k], (next[k] - gains[k]) * factor))
+}
+
+/// C's `(long)x` as x86-64's `cvttss2si` computes it: truncation, or `i64::MIN` for NaN and for
+/// values outside `i64` (UB in C++; Rust's `as` saturates instead).
+fn long(x: f32) -> i64 {
+    if x.is_nan() || x >= 9_223_372_036_854_775_808.0 {
+        i64::MIN
     } else {
-        x as i32
+        x as i64
     }
 }
 
@@ -115,7 +121,7 @@ impl StereoPan {
             let right = level * (pos * 0.5 + 0.5);
             return (level - right, right);
         }
-        let ipos = int32(1024.0 * pos + 1024.0 + 0.5).clamp(0, 2048) as usize;
+        let ipos = cvtt(1024.0 * pos + 1024.0 + 0.5).clamp(0, 2048) as usize;
         (level * sine[2048 - ipos], level * sine[ipos])
     }
 
@@ -169,9 +175,9 @@ impl StereoPan {
         if pos != self.pos || self.level != level {
             let (next_left, next_right) = self.gains(sine, pos, level);
             let factor = ctx.own.slope_factor as f32;
-            let slopes = ((next_left - left) * factor, (next_right - right) * factor);
+            let pairs = slopes([left, right], [next_left, next_right], factor);
             let this = *self;
-            ramp(len, (left, slopes.0), (right, slopes.1), |i, l, r| {
+            ramp(len, len.is_multiple_of(16), pairs, |i, [l, r]| {
                 this.write(ctx, i, l, r)
             });
             (self.pos, self.level, self.left, self.right) = (pos, level, next_left, next_right);
@@ -276,8 +282,8 @@ impl LinXFade2 {
         let factor = ctx.own.slope_factor as f32;
         self.pos = pos;
         if nova {
-            let slopes = ((1.0 - next - (1.0 - amp)) * factor, (next - amp) * factor);
-            ramp(len, (1.0 - amp, slopes.0), (amp, slopes.1), |i, l, r| {
+            let pairs = slopes([1.0 - amp, amp], [1.0 - next, next], factor);
+            ramp(len, true, pairs, |i, [l, r]| {
                 out[i] = at(a, i) * l + at(b, i) * r;
             });
             self.amp = next;
@@ -329,26 +335,86 @@ impl UnitDef for LinXFade2Ctor {
     }
 }
 
-/// `Rotate2.ar(x, y, pos)`: rotates a two-channel sound field by `pos * pi` radians. Two outputs.
+/// scsynth's `rsqrt2_f`, `1.f / std::sqrt(2.f)`.
+const RSQRT2: f32 = 1.0 / SQRT_2;
+
+/// `(sin, cos)` from scsynth's sine table at `ipos & kSineMask`, the cosine a quarter turn on. The C
+/// casts making `ipos`, `(int32)` and `(long)`, are UB for NaN or a value past their type; plyphon
+/// follows x86 ([`cvtt`], [`long`]), whose minimum masks to 0.
+fn table_sin_cos(sine: &[f32], ipos: i64) -> (f32, f32) {
+    let isin = (ipos & 8191) as usize;
+    (sine[isin], sine[(isin + 2048) & 8191])
+}
+
+/// Writes `in * gain` to output `k` for each of `gains`: held, or ramped to `next` by `CALCSLOPE`
+/// (in nova-simd's lanes when `nova`). Leaves `gains` where scsynth does: at `next` after a nova
+/// ramp, at the accumulated gains after a scalar one (`PanB2_next_nova` and `PanB2_next`).
+fn encode<const N: usize>(
+    ctx: &mut ProcessCtx<'_>,
+    nova: bool,
+    gains: &mut [f32; N],
+    next: Option<[f32; N]>,
+) {
+    let len = ctx.outs.audio(0).len();
+    let input = ctx.ins.signal(0);
+    let mut write = |i, g: [f32; N]| {
+        let z = at(input, i);
+        for (k, g) in g.into_iter().enumerate() {
+            ctx.outs.audio(k)[i] = z * g;
+        }
+    };
+    let Some(next) = next else {
+        (0..len).for_each(|i| write(i, *gains));
+        return;
+    };
+    let pairs = slopes(*gains, next, ctx.own.slope_factor as f32);
+    let end = ramp(len, nova, pairs, write);
+    *gains = if nova { next } else { end };
+}
+
+/// `Rotate2.ar(x, y, pos)`: rotates a two-channel sound field by `pos * pi` radians, a port of
+/// scsynth's `Rotate2_next_ak`. A `pos` change ramps the table's sine and cosine across the block.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Rotate2 {
-    _pad: u32,
+    pos: f32,
+    sint: f32,
+    cost: f32,
+}
+
+impl Rotate2 {
+    /// The table's `[sin, cos]` of `pos * pi`, from `(int32)(pos * 4096.f)`.
+    fn rotation(sine: &[f32], pos: f32) -> [f32; 2] {
+        let (sin, cos) = table_sin_cos(sine, i64::from(cvtt(pos * 4096.0)));
+        [sin, cos]
+    }
 }
 
 impl Unit for Rotate2 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.pos = ctx.ins.control(2);
+        [self.sint, self.cost] = Self::rotation(ctx.wavetables.sc_sine(), self.pos);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let angle = ctx.ins.control(2) * PI;
-        let (sint, cost) = (math::sin(angle), math::cos(angle));
-        let x_in = ctx.ins.signal(0);
-        let y_in = ctx.ins.signal(1);
-        // Compute both outputs from the two inputs per sample, then write each channel.
-        for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(x_in).zip(y_in) {
-            *o = cost * x + sint * y;
+        let len = ctx.outs.audio(0).len();
+        let (x, y, pos) = (ctx.ins.signal(0), ctx.ins.signal(1), ctx.ins.control(2));
+        let gains = [self.sint, self.cost];
+        let mut write = |i, [sint, cost]: [f32; 2]| {
+            let (x, y) = (at(x, i), at(y, i));
+            ctx.outs.audio(0)[i] = cost * x + sint * y;
+            ctx.outs.audio(1)[i] = cost * y - sint * x;
+        };
+        if pos == self.pos {
+            (0..len).for_each(|i| write(i, gains));
+            return DoneAction::Nothing;
         }
-        for ((o, &x), &y) in ctx.outs.audio(1).iter_mut().zip(x_in).zip(y_in) {
-            *o = cost * y - sint * x;
-        }
+        let next = Self::rotation(ctx.wavetables.sc_sine(), pos);
+        let pairs = slopes(gains, next, ctx.own.slope_factor as f32);
+        ramp(len, false, pairs, write);
+        [self.sint, self.cost] = next;
+        self.pos = pos;
         DoneAction::Nothing
     }
 }
@@ -361,20 +427,17 @@ impl UnitDef for Rotate2Ctor {
         if ctx.input_rates.len() < 3 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(Rotate2 { _pad: 0 }))
+        Ok(unit_spec(Rotate2::zeroed()))
     }
 }
 
-/// Multiply `input` by `amp` into output channel `ch`.
-fn write_scaled(outs: &mut Outputs<'_>, ch: usize, input: &[f32], amp: f32) {
-    for (o, &x) in outs.audio(ch).iter_mut().zip(input) {
-        *o = x * amp;
-    }
-}
-
-/// Project an out-of-square `(x, y)` onto the unit square's edge (scsynth's `Pan4` clamp).
+/// Project an out-of-square `(x, y)` onto the unit square's edge (scsynth's `Pan4` clamp). A NaN
+/// coordinate fails every comparison: alone it projects nothing, and beside an out-of-range one it
+/// takes the last branch, as in scsynth (`x` NaN, `y` 2 gives `x` -1, `y` NaN).
+// `RangeInclusive::contains` would take a NaN as outside.
+#[allow(clippy::manual_range_contains)]
 fn project_square(mut x: f32, mut y: f32) -> (f32, f32) {
-    if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+    if x < -1.0 || x > 1.0 || y < -1.0 || y > 1.0 {
         let xabs = x.abs();
         if y > xabs {
             x = (x + y) / y - 1.0;
@@ -393,27 +456,50 @@ fn project_square(mut x: f32, mut y: f32) -> (f32, f32) {
     (x, y)
 }
 
-/// `Pan4.ar(in, xpos, ypos, level)`: pan a mono signal across four channels (front-left, front-right,
-/// back-left, back-right) by an equal-power law on each axis. `xpos`/`ypos` run -1 to +1.
+/// `Pan4.ar(in, xpos, ypos, level)`: pans a mono signal across four channels (front-left,
+/// front-right, back-left, back-right), a port of scsynth's `Pan4_next`. Each axis takes `Pan2`'s
+/// equal-power pair from the sine table; a control change ramps the gains.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Pan4 {
-    _pad: u32,
+    xpos: f32,
+    ypos: f32,
+    level: f32,
+    amps: [f32; 4],
+}
+
+impl Pan4 {
+    /// The `[LF, RF, LB, RB]` gains.
+    fn gains(sine: &[f32], [xpos, ypos, level]: [f32; 3]) -> [f32; 4] {
+        let (x, y) = project_square(xpos, ypos);
+        let ix = cvtt(1024.0 * x + 1024.0 + 0.5).clamp(0, 2048) as usize;
+        let iy = cvtt(1024.0 * y + 1024.0 + 0.5).clamp(0, 2048) as usize;
+        let (left, right) = (sine[2048 - ix], sine[ix]);
+        let (front, back) = (sine[iy] * level, sine[2048 - iy] * level);
+        [left * front, right * front, left * back, right * back]
+    }
 }
 
 impl Unit for Pan4 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        // `Pan4_Ctor` writes the first sample itself rather than running `Pan4_next`.
+        let controls = [1, 2, 3].map(|i| ctx.ins.control(i));
+        [self.xpos, self.ypos, self.level] = controls;
+        self.amps = Self::gains(ctx.wavetables.sc_sine(), controls);
+        let z = ctx.ins.control(0);
+        for (k, amp) in self.amps.into_iter().enumerate() {
+            ctx.outs.audio(k)[0] = z * amp;
+        }
+        DoneAction::Nothing
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let (xpos, ypos) = project_square(ins.control(1), ins.control(2));
-        let level = ins.control(3);
-        let (leftamp, rightamp) = equal_power(xpos, 1.0);
-        let (backamp, frontamp) = equal_power(ypos, 1.0);
-        let (frontamp, backamp) = (frontamp * level, backamp * level);
-        let input = ins.signal(0);
-        write_scaled(&mut ctx.outs, 0, input, leftamp * frontamp);
-        write_scaled(&mut ctx.outs, 1, input, rightamp * frontamp);
-        write_scaled(&mut ctx.outs, 2, input, leftamp * backamp);
-        write_scaled(&mut ctx.outs, 3, input, rightamp * backamp);
+        let controls = [1, 2, 3].map(|i| ctx.ins.control(i));
+        let next = (controls != [self.xpos, self.ypos, self.level]).then(|| {
+            [self.xpos, self.ypos, self.level] = controls;
+            Self::gains(ctx.wavetables.sc_sine(), controls)
+        });
+        encode(ctx, false, &mut self.amps, next);
         DoneAction::Nothing
     }
 }
@@ -426,31 +512,51 @@ impl UnitDef for Pan4Ctor {
         if ctx.input_rates.len() < 4 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(Pan4 { _pad: 0 }))
+        Ok(unit_spec(Pan4::zeroed()))
     }
 }
 
-/// `PanB.ar(in, azimuth, elevation, gain)`: encode a mono signal to first-order 3D ambisonic B-format
-/// (`W`, `X`, `Y`, `Z`). `azimuth` and `elevation` are in units where `1` is half a turn.
+/// `PanB.ar(in, azimuth, elevation, gain)`: encodes a mono signal to first-order 3D B-format (`W`,
+/// `X`, `Y`, `Z`), a port of scsynth's `PanB_next`. `azimuth` and `elevation` are in half turns and
+/// index the sine table; a control change ramps the gains.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct PanB {
-    _pad: u32,
+    azimuth: f32,
+    elevation: f32,
+    level: f32,
+    amps: [f32; 4],
+}
+
+impl PanB {
+    /// The `[W, X, Y, Z]` gains.
+    fn gains(sine: &[f32], [azimuth, elevation, level]: [f32; 3]) -> [f32; 4] {
+        let (sina, cosa) = table_sin_cos(sine, long(azimuth * 4096.0));
+        let (sinb, cosb) = table_sin_cos(sine, long(elevation * 2048.0));
+        [
+            RSQRT2 * level,
+            cosa * cosb * level,
+            -sina * cosb * level,
+            sinb * level,
+        ]
+    }
 }
 
 impl Unit for PanB {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        let controls = [1, 2, 3].map(|i| ctx.ins.control(i));
+        [self.azimuth, self.elevation, self.level] = controls;
+        self.amps = Self::gains(ctx.wavetables.sc_sine(), controls);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let a = PI * ins.control(1);
-        let e = FRAC_PI_2 * ins.control(2);
-        let level = ins.control(3);
-        let (sina, cosa) = (-math::sin(a), math::cos(a));
-        let (sinb, cosb) = (math::sin(e), math::cos(e));
-        let input = ins.signal(0);
-        write_scaled(&mut ctx.outs, 0, input, FRAC_1_SQRT_2 * level);
-        write_scaled(&mut ctx.outs, 1, input, cosa * cosb * level);
-        write_scaled(&mut ctx.outs, 2, input, sina * cosb * level);
-        write_scaled(&mut ctx.outs, 3, input, sinb * level);
+        let controls = [1, 2, 3].map(|i| ctx.ins.control(i));
+        let next = (controls != [self.azimuth, self.elevation, self.level]).then(|| {
+            [self.azimuth, self.elevation, self.level] = controls;
+            Self::gains(ctx.wavetables.sc_sine(), controls)
+        });
+        encode(ctx, false, &mut self.amps, next);
         DoneAction::Nothing
     }
 }
@@ -463,28 +569,42 @@ impl UnitDef for PanBCtor {
         if ctx.input_rates.len() < 4 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(PanB { _pad: 0 }))
+        Ok(unit_spec(PanB::zeroed()))
     }
 }
 
-/// `PanB2.ar(in, azimuth, gain)`: encode a mono signal to 2D (planar) ambisonic B-format (`W`, `X`,
-/// `Y`). `azimuth` is in units where `1` is half a turn.
+/// The `[W, X, Y]` gains of `PanB2` and `BiPanB2`.
+fn b2_gains(sine: &[f32], azimuth: f32, level: f32) -> [f32; 3] {
+    let (sina, cosa) = table_sin_cos(sine, long(azimuth * 4096.0));
+    [RSQRT2 * level, cosa * level, -sina * level]
+}
+
+/// `PanB2.ar(in, azimuth, gain)`: encodes a mono signal to 2D B-format (`W`, `X`, `Y`), a port of
+/// scsynth's `PanB2_next` and, for a block that is a multiple of 16, `PanB2_next_nova`. `azimuth`
+/// is in half turns; a control change ramps the gains.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct PanB2 {
-    _pad: u32,
+    azimuth: f32,
+    level: f32,
+    amps: [f32; 3],
 }
 
 impl Unit for PanB2 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        (self.azimuth, self.level) = (ctx.ins.control(1), ctx.ins.control(2));
+        self.amps = b2_gains(ctx.wavetables.sc_sine(), self.azimuth, self.level);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let a = PI * ins.control(1);
-        let level = ins.control(2);
-        let (sina, cosa) = (-math::sin(a), math::cos(a));
-        let input = ins.signal(0);
-        write_scaled(&mut ctx.outs, 0, input, FRAC_1_SQRT_2 * level);
-        write_scaled(&mut ctx.outs, 1, input, cosa * level);
-        write_scaled(&mut ctx.outs, 2, input, sina * level);
+        let (azimuth, level) = (ctx.ins.control(1), ctx.ins.control(2));
+        let next = (azimuth != self.azimuth || level != self.level).then(|| {
+            (self.azimuth, self.level) = (azimuth, level);
+            b2_gains(ctx.wavetables.sc_sine(), azimuth, level)
+        });
+        let nova = ctx.outs.audio(0).len().is_multiple_of(16);
+        encode(ctx, nova, &mut self.amps, next);
         DoneAction::Nothing
     }
 }
@@ -497,36 +617,53 @@ impl UnitDef for PanB2Ctor {
         if ctx.input_rates.len() < 3 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(PanB2 { _pad: 0 }))
+        Ok(unit_spec(PanB2::zeroed()))
     }
 }
 
-/// `BiPanB2.ar(inA, inB, azimuth, gain)`: encode two anti-phase signals to 2D B-format - the sum goes
-/// to `W`, and the difference `inA - inB` is panned to `X`/`Y` at `azimuth` (as if two sources face
-/// opposite directions).
+/// `BiPanB2.ar(inA, inB, azimuth, gain)`: encodes two anti-phase signals to 2D B-format, a port of
+/// scsynth's `BiPanB2_next`: `W` takes `inA + inB`, and `X`/`Y` pan `inA - inB` to `azimuth`. A
+/// control change ramps the gains, `W`'s only when its slope is not zero.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct BiPanB2 {
-    _pad: u32,
+    azimuth: f32,
+    level: f32,
+    amps: [f32; 3],
 }
 
 impl Unit for BiPanB2 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        (self.azimuth, self.level) = (ctx.ins.control(2), ctx.ins.control(3));
+        self.amps = b2_gains(ctx.wavetables.sc_sine(), self.azimuth, self.level);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let a = PI * ins.control(2);
-        let level = ins.control(3);
-        let (sina, cosa) = (-math::sin(a), math::cos(a));
-        let (w_amp, x_amp, y_amp) = (FRAC_1_SQRT_2 * level, cosa * level, sina * level);
-        let in_a = ins.signal(0);
-        let in_b = ins.signal(1);
-        for (o, (&a, &b)) in ctx.outs.audio(0).iter_mut().zip(in_a.iter().zip(in_b)) {
-            *o = (a + b) * w_amp;
+        let len = ctx.outs.audio(0).len();
+        let (a, b) = (ctx.ins.signal(0), ctx.ins.signal(1));
+        let (azimuth, level) = (ctx.ins.control(2), ctx.ins.control(3));
+        let mut slopes = [0.0; 3];
+        let changed = azimuth != self.azimuth || level != self.level;
+        if changed {
+            (self.azimuth, self.level) = (azimuth, level);
+            let next = b2_gains(ctx.wavetables.sc_sine(), azimuth, level);
+            let factor = ctx.own.slope_factor as f32;
+            slopes = core::array::from_fn(|k| (next[k] - self.amps[k]) * factor);
         }
-        for (o, (&a, &b)) in ctx.outs.audio(1).iter_mut().zip(in_a.iter().zip(in_b)) {
-            *o = (a - b) * x_amp;
-        }
-        for (o, (&a, &b)) in ctx.outs.audio(2).iter_mut().zip(in_a.iter().zip(in_b)) {
-            *o = (a - b) * y_amp;
+        // `if (W_slope == 0.f)` leaves `W_amp` unstepped (PanUGens.cpp:1194).
+        let steps = [changed && slopes[0] != 0.0, changed, changed];
+        for i in 0..len {
+            let (a, b) = (at(a, i), at(b, i));
+            let [w, x, y] = self.amps;
+            ctx.outs.audio(0)[i] = (a + b) * w;
+            ctx.outs.audio(1)[i] = (a - b) * x;
+            ctx.outs.audio(2)[i] = (a - b) * y;
+            for k in 0..3 {
+                if steps[k] {
+                    self.amps[k] += slopes[k];
+                }
+            }
         }
         DoneAction::Nothing
     }
@@ -540,55 +677,47 @@ impl UnitDef for BiPanB2Ctor {
         if ctx.input_rates.len() < 4 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(BiPanB2 { _pad: 0 }))
+        Ok(unit_spec(BiPanB2::zeroed()))
     }
 }
 
-/// `DecodeB2.ar(numChans, w, x, y, orientation)`: decode 2D B-format (`W`, `X`, `Y`) to `numChans`
-/// speakers evenly spaced around a ring, `orientation` rotating the whole array. Each speaker mixes
-/// `W`/`X`/`Y` by decode gains rotated one speaker-step from the last.
+/// `DecodeB2.ar(numChans, w, x, y, orientation)`: decodes 2D B-format to `numChans` speakers evenly
+/// spaced around a ring, a port of scsynth's `DecodeB2_next` (its nova-simd twin computes the same).
+/// Each speaker's `X`/`Y` gains turn one speaker step from the last; `orientation` is read once.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct DecodeB2 {
-    /// The per-speaker rotation `(cos, sin)` of the decode gains (`2*pi / numChans`).
     cosa: f32,
     sina: f32,
-    /// The `W` decode gain (constant `1/sqrt(2)`) and the first speaker's `X`/`Y` gains (from
-    /// `orientation`).
-    w_amp: f32,
-    x0: f32,
-    y0: f32,
+    x_amp: f32,
+    y_amp: f32,
     num_channels: u32,
 }
 
 impl Unit for DecodeB2 {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let num = self.num_channels.max(1) as f32;
-        let angle = 2.0 * PI / num;
-        let orientation = ctx.ins.control(3);
-        self.cosa = math::cos(angle);
-        self.sina = math::sin(angle);
-        self.w_amp = FRAC_1_SQRT_2;
-        self.x0 = 0.5 * math::cos(orientation * angle);
-        self.y0 = 0.5 * math::sin(orientation * angle);
+        // `DecodeB2_Ctor` runs its calc before setting the gains, reading them uninitialised (UB,
+        // PanUGens.cpp:1485); plyphon sets them first. `cos`/`sin` take doubles here (1491-1495).
+        let angle = TAU / self.num_channels as f32;
+        let turn = (ctx.ins.control(3) * angle) as f64;
+        self.cosa = math::cos(angle as f64) as f32;
+        self.sina = math::sin(angle as f64) as f32;
+        self.x_amp = 0.5 * math::cos(turn) as f32;
+        self.y_amp = 0.5 * math::sin(turn) as f32;
         self.process(ctx)
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let w_in = ins.signal(0);
-        let x_in = ins.signal(1);
-        let y_in = ins.signal(2);
-        let (cosa, sina, w_amp) = (self.cosa, self.sina, self.w_amp);
-        let (mut x_amp, mut y_amp) = (self.x0, self.y0);
-        for ch in 0..self.num_channels as usize {
-            let out = ctx.outs.audio(ch);
-            for (i, o) in out.iter_mut().enumerate() {
-                *o = w_in[i] * w_amp + x_in[i] * x_amp + y_in[i] * y_amp;
+        let (w, x, y) = (ctx.ins.signal(0), ctx.ins.signal(1), ctx.ins.signal(2));
+        let (mut x_amp, mut y_amp) = (self.x_amp, self.y_amp);
+        for k in 0..self.num_channels as usize {
+            for (i, o) in ctx.outs.audio(k).iter_mut().enumerate() {
+                *o = at(w, i) * FRAC_1_SQRT_2 + at(x, i) * x_amp + at(y, i) * y_amp;
             }
-            let x_next = x_amp * cosa + y_amp * sina;
-            y_amp = y_amp * cosa - x_amp * sina;
-            x_amp = x_next;
+            (x_amp, y_amp) = (
+                x_amp * self.cosa + y_amp * self.sina,
+                y_amp * self.cosa - x_amp * self.sina,
+            );
         }
         DoneAction::Nothing
     }
@@ -603,46 +732,76 @@ impl UnitDef for DecodeB2Ctor {
             return Err(BuildError::WrongInputCount);
         }
         Ok(unit_spec(DecodeB2 {
-            cosa: 0.0,
-            sina: 0.0,
-            w_amp: 0.0,
-            x0: 0.0,
-            y0: 0.0,
-            num_channels: ctx.num_outputs.max(1) as u32,
+            num_channels: ctx.num_outputs as u32,
+            ..DecodeB2::zeroed()
         }))
     }
 }
 
-/// `PanAz.ar(numChans, in, pos, level, width, orientation)`: pan a mono signal around a ring of
-/// `numChans` speakers. `pos` runs the source around the ring (2 = full circle), `width` sets how many
-/// speakers it spreads over (a raised-sine window), `orientation` offsets the array.
+/// `PanAz.ar(numChans, in, pos, level, width, orientation)`: pans a mono signal around a ring of
+/// `numChans` speakers, a port of scsynth's `PanAz_next_ak` (`PanAz_next_ak_nova` for a block that
+/// is a multiple of 16) and `PanAz_next_aa`. A speaker's gain is `level * gSine[4096 * chanpos]`
+/// within `width` speakers of `pos`; a control-rate change ramps each gain, kept in aux memory.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct PanAz {
     num_channels: u32,
+    /// `1` when `pos` is audio-rate (`PanAz_next_aa`).
+    aa: u32,
+}
+
+/// A speaker's gain at `chanpos`, wrapped to the ring's `range`.
+fn az_gain(sine: &[f32], level: f32, chanpos: f32, range: f32, rrange: f32) -> f32 {
+    let chanpos = chanpos - range * math::floor(rrange * chanpos);
+    if chanpos >= 1.0 {
+        return 0.0;
+    }
+    // NaN or a `chanpos` at or below -1/4096 indexes outside `gSine` (UB in scsynth); `as usize`
+    // reads index 0, as the cast does for one above it.
+    level * sine[(4096.0 * chanpos) as usize]
 }
 
 impl Unit for PanAz {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        ctx.aux.f32_mut().fill(0.0);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let ins = ctx.ins;
-        let num = self.num_channels as usize;
-        let level = ins.control(2);
-        let width = ins.control(3).abs();
-        let orientation = ins.control(4);
-        let rwidth = if width > 0.0 { 1.0 / width } else { 0.0 };
-        let range = num as f32 * rwidth;
-        let rrange = if range > 0.0 { 1.0 / range } else { 0.0 };
-        let pos = ins.control(1) * 0.5 * num as f32 + width * 0.5 + orientation;
-        let input = ins.signal(0);
-        for ch in 0..num {
-            let mut chanpos = (pos - ch as f32) * rwidth;
-            chanpos -= range * math::floor(rrange * chanpos);
-            let amp = if chanpos >= 1.0 {
-                0.0
+        let len = ctx.outs.audio(0).len();
+        let sine = ctx.wavetables.sc_sine();
+        let (input, level) = (ctx.ins.signal(0), ctx.ins.control(2));
+        let (width, orientation) = (ctx.ins.control(3).abs(), ctx.ins.control(4));
+        let n = self.num_channels as f32;
+        let rwidth = (1.0 / width as f64) as f32;
+        let range = n * rwidth;
+        let rrange = (1.0 / range as f64) as f32;
+        if self.aa != 0 {
+            let (pos, offset) = (ctx.ins.signal(1), width * 0.5 + orientation);
+            for k in 0..self.num_channels as usize {
+                for (i, o) in ctx.outs.audio(k).iter_mut().enumerate() {
+                    let chanpos = ((at(pos, i) * (0.5 * n) + offset) - k as f32) * rwidth;
+                    *o = at(input, i) * az_gain(sine, level, chanpos, range, rrange);
+                }
+            }
+            return DoneAction::Nothing;
+        }
+        let pos = ctx.ins.control(1) * 0.5 * n + width * 0.5 + orientation;
+        let (nova, factor) = (len.is_multiple_of(16), ctx.own.slope_factor as f32);
+        for (k, chanamp) in ctx.aux.f32_mut().iter_mut().enumerate() {
+            let out = ctx.outs.audio(k);
+            let next = az_gain(sine, level, (pos - k as f32) * rwidth, range, rrange);
+            if next != *chanamp {
+                let pairs = slopes([*chanamp], [next], factor);
+                ramp(len, nova, pairs, |i, [g]| out[i] = at(input, i) * g);
+                *chanamp = next;
+            } else if next == 0.0 {
+                out.fill(0.0);
             } else {
-                level * math::sin(PI * chanpos)
-            };
-            write_scaled(&mut ctx.outs, ch, input, amp);
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = at(input, i) * *chanamp;
+                }
+            }
         }
         DoneAction::Nothing
     }
@@ -656,8 +815,16 @@ impl UnitDef for PanAzCtor {
         if ctx.input_rates.len() < 5 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(PanAz {
-            num_channels: ctx.num_outputs.max(1) as u32,
-        }))
+        let num_channels = ctx.num_outputs;
+        let aa = ctx.input_rates[1] == Rate::Audio;
+        let chanamps = if aa { 0 } else { num_channels };
+        Ok(unit_spec_aux(
+            PanAz {
+                num_channels: num_channels as u32,
+                aa: aa as u32,
+            },
+            chanamps * core::mem::size_of::<f32>(),
+            core::mem::align_of::<f32>(),
+        ))
     }
 }
