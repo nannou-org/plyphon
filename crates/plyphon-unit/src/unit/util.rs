@@ -25,30 +25,6 @@ fn smoothing_coef(time: f32, sample_rate: f32) -> f32 {
     }
 }
 
-/// One exponential-lag step: move `prev` a fraction `b1` of the way toward `x` (a one-pole smoother).
-#[inline]
-fn lag_step(prev: f32, x: f32, b1: f32) -> f32 {
-    x + b1 * (prev - x)
-}
-
-/// One asymmetric-lag step: smooth with `b1u` while rising toward `x`, `b1d` while falling.
-#[inline]
-fn lag_ud_step(prev: f32, x: f32, b1u: f32, b1d: f32) -> f32 {
-    let b1 = if x > prev { b1u } else { b1d };
-    x + b1 * (prev - x)
-}
-
-/// One three-stage asymmetric-lag step for `Lag3UD`. Its third stage keys off `y1a > y1b` (not
-/// `y1b > y1c`) - a quirk of scsynth's `Lag3UD_next` we preserve for bit-compatibility.
-#[inline]
-fn lag3ud_step(y1a: &mut f32, y1b: &mut f32, y1c: &mut f32, x: f32, b1u: f32, b1d: f32) -> f32 {
-    *y1a = lag_ud_step(*y1a, x, b1u, b1d);
-    *y1b = lag_ud_step(*y1b, *y1a, b1u, b1d);
-    let b1 = if *y1a > *y1b { b1u } else { b1d };
-    *y1c = *y1b + b1 * (*y1c - *y1b);
-    *y1c
-}
-
 /// `MulAdd.ar/kr(in, mul, add)`: `in * mul + add`, a fused scale-and-offset. `in` may be audio- or
 /// control-rate; `mul`/`add` are taken at control rate.
 #[repr(C)]
@@ -217,391 +193,112 @@ impl UnitDef for LagCtor {
     }
 }
 
-/// `Lag2.ar/kr(in, lagTime)`: two [`Lag`]s in series - a smoother, more rounded response than a single
-/// `Lag`. `in` is audio- or control-rate; `lagTime` is control-rate.
+/// `Lag2`/`Lag3` (`in, lagTime`) and `LagUD`/`Lag2UD`/`Lag3UD` (`in, lagTimeU, lagTimeD`): one, two
+/// or three one-pole stages in series, a port of scsynth's `Lag2_next_k`, `Lag3_next`, `LagUD_next`,
+/// `Lag2UD_next` and `Lag3UD_next`. State and coefficients are `f64`, and a new lag time moves the
+/// coefficients across the block. An up/down stage smooths with the rising coefficient when its
+/// input is above it, except that `Lag3UD`'s third stage asks whether the first is above the second.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-pub struct Lag2 {
-    lag_time: f32,
-    b1: f32,
-    y1a: f32,
-    y1b: f32,
-    in_audio: u32,
-}
-
-impl Lag2 {
-    const IN: usize = 0;
-    const TIME: usize = 1;
-}
-
-impl Unit for Lag2 {
-    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let x = ctx.ins.control(Self::IN);
-        self.y1a = x;
-        self.y1b = x;
-        self.process(ctx)
-    }
-
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let lag = ctx.ins.control(Self::TIME);
-        if lag != self.lag_time {
-            self.b1 = smoothing_coef(lag, ctx.own.sample_rate as f32);
-            self.lag_time = lag;
-        }
-        let b1 = self.b1;
-        let (mut y1a, mut y1b) = (self.y1a, self.y1b);
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                y1a = lag_step(y1a, x, b1);
-                y1b = lag_step(y1b, y1a, b1);
-                *o = y1b;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                y1a = lag_step(y1a, x, b1);
-                y1b = lag_step(y1b, y1a, b1);
-                *o = y1b;
-            }
-        }
-        self.y1a = ops::zapgremlins(y1a);
-        self.y1b = ops::zapgremlins(y1b);
-        DoneAction::Nothing
-    }
-}
-
-/// Constructor for [`Lag2`].
-pub struct Lag2Ctor;
-
-impl UnitDef for Lag2Ctor {
-    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(Lag2 {
-            lag_time: -1.0, // force coefficient computation on the first block
-            b1: 0.0,
-            y1a: 0.0,
-            y1b: 0.0,
-            in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
-        }))
-    }
-}
-
-/// `Lag3.ar/kr(in, lagTime)`: three [`Lag`]s in series - even smoother than [`Lag2`].
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct Lag3 {
-    lag_time: f32,
-    b1: f32,
-    y1a: f32,
-    y1b: f32,
-    y1c: f32,
-    in_audio: u32,
-}
-
-impl Lag3 {
-    const IN: usize = 0;
-    const TIME: usize = 1;
-}
-
-impl Unit for Lag3 {
-    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let x = ctx.ins.control(Self::IN);
-        self.y1a = x;
-        self.y1b = x;
-        self.y1c = x;
-        self.process(ctx)
-    }
-
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let lag = ctx.ins.control(Self::TIME);
-        if lag != self.lag_time {
-            self.b1 = smoothing_coef(lag, ctx.own.sample_rate as f32);
-            self.lag_time = lag;
-        }
-        let b1 = self.b1;
-        let (mut y1a, mut y1b, mut y1c) = (self.y1a, self.y1b, self.y1c);
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                y1a = lag_step(y1a, x, b1);
-                y1b = lag_step(y1b, y1a, b1);
-                y1c = lag_step(y1c, y1b, b1);
-                *o = y1c;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                y1a = lag_step(y1a, x, b1);
-                y1b = lag_step(y1b, y1a, b1);
-                y1c = lag_step(y1c, y1b, b1);
-                *o = y1c;
-            }
-        }
-        self.y1a = ops::zapgremlins(y1a);
-        self.y1b = ops::zapgremlins(y1b);
-        self.y1c = ops::zapgremlins(y1c);
-        DoneAction::Nothing
-    }
-}
-
-/// Constructor for [`Lag3`].
-pub struct Lag3Ctor;
-
-impl UnitDef for Lag3Ctor {
-    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(Lag3 {
-            lag_time: -1.0,
-            b1: 0.0,
-            y1a: 0.0,
-            y1b: 0.0,
-            y1c: 0.0,
-            in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
-        }))
-    }
-}
-
-/// `LagUD.ar/kr(in, lagTimeU, lagTimeD)`: an asymmetric [`Lag`] with separate smoothing times for a
-/// rising input (`lagTimeU`) and a falling one (`lagTimeD`).
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct LagUD {
+pub struct LagCascade {
+    y: [f64; 3],
+    b1u: f64,
+    b1d: f64,
     lag_u: f32,
     lag_d: f32,
-    b1u: f32,
-    b1d: f32,
-    y1: f32,
+    stages: u32,
+    /// `0`/`1`: whether rising and falling have their own lag times.
+    ud: u32,
+    /// `0`/`1`: whether `in` is audio-rate.
     in_audio: u32,
+    _pad: u32,
 }
 
-impl LagUD {
-    const IN: usize = 0;
-    const UP: usize = 1;
-    const DOWN: usize = 2;
-
-    /// Recompute both coefficients when either lag time changes.
-    fn update(&mut self, ctx: &ProcessCtx<'_>) {
-        let (lu, ld) = (ctx.ins.control(Self::UP), ctx.ins.control(Self::DOWN));
-        if lu != self.lag_u || ld != self.lag_d {
-            let sr = ctx.own.sample_rate as f32;
-            self.b1u = smoothing_coef(lu, sr);
-            self.b1d = smoothing_coef(ld, sr);
-            self.lag_u = lu;
-            self.lag_d = ld;
+impl LagCascade {
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>) {
+        let lag_u = ctx.ins.control(1);
+        let lag_d = if self.ud != 0 {
+            ctx.ins.control(2)
+        } else {
+            lag_u
+        };
+        let (mut b1u, mut b1d) = (self.b1u, self.b1d);
+        let (mut b1u_slope, mut b1d_slope) = (0.0, 0.0);
+        if lag_u != self.lag_u || lag_d != self.lag_d {
+            let sr = ctx.own.sample_rate;
+            let coef = |lag: f32| {
+                if lag == 0.0 {
+                    0.0
+                } else {
+                    math::exp(decay::LOG001 / (lag as f64 * sr))
+                }
+            };
+            (self.b1u, self.b1d) = (coef(lag_u), coef(lag_d));
+            b1u_slope = (self.b1u - b1u) * ctx.own.slope_factor;
+            b1d_slope = (self.b1d - b1d) * ctx.own.slope_factor;
+            (self.lag_u, self.lag_d) = (lag_u, lag_d);
         }
+        let x = ctx.ins.control(0) as f64;
+        let audio = if self.in_audio != 0 {
+            ctx.ins.audio(0)
+        } else {
+            &[]
+        };
+        let mut y = self.y;
+        for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
+            b1u += b1u_slope;
+            b1d += b1d_slope;
+            let mut x = audio.get(i).map_or(x, |&x| x as f64);
+            for k in 0..self.stages as usize {
+                let rising = if k == 2 { y[0] > y[1] } else { x > y[k] };
+                let b1 = if rising { b1u } else { b1d };
+                y[k] = x + b1 * (y[k] - x);
+                x = y[k];
+            }
+            *o = x as f32;
+        }
+        self.y = y.map(zap);
     }
 }
 
-impl Unit for LagUD {
+impl Unit for LagCascade {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.y1 = ctx.ins.control(Self::IN);
-        self.process(ctx)
+        // The constructors start every stage at the input, then calc one sample.
+        self.y = [ctx.ins.control(0) as f64; 3];
+        self.next(ctx);
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.update(ctx);
-        let (b1u, b1d) = (self.b1u, self.b1d);
-        let mut y1 = self.y1;
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                y1 = lag_ud_step(y1, x, b1u, b1d);
-                *o = y1;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                y1 = lag_ud_step(y1, x, b1u, b1d);
-                *o = y1;
-            }
-        }
-        self.y1 = ops::zapgremlins(y1);
+        self.next(ctx);
         DoneAction::Nothing
     }
 }
 
-/// Constructor for [`LagUD`].
-pub struct LagUDCtor;
+/// Constructor for [`LagCascade`]: `Lag2` and `Lag3` with `stages` 2 and 3, `LagUD`, `Lag2UD` and
+/// `Lag3UD` with `ud` and `stages` 1 to 3.
+pub struct LagCascadeCtor {
+    /// Number of one-pole stages.
+    pub stages: u32,
+    /// Whether rising and falling have their own lag times.
+    pub ud: bool,
+}
 
-impl UnitDef for LagUDCtor {
+impl UnitDef for LagCascadeCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.len() < 3 {
+        if ctx.input_rates.len() < 2 + self.ud as usize {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(LagUD {
-            lag_u: -1.0,
-            lag_d: -1.0,
+        Ok(unit_spec(LagCascade {
+            y: [0.0; 3],
             b1u: 0.0,
             b1d: 0.0,
-            y1: 0.0,
+            lag_u: f32::NAN, // scsynth's `uninitializedControl`
+            lag_d: f32::NAN,
+            stages: self.stages,
+            ud: self.ud as u32,
             in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
-        }))
-    }
-}
-
-/// `Lag2UD.ar/kr(in, lagTimeU, lagTimeD)`: two [`LagUD`]s in series.
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct Lag2UD {
-    lag_u: f32,
-    lag_d: f32,
-    b1u: f32,
-    b1d: f32,
-    y1a: f32,
-    y1b: f32,
-    in_audio: u32,
-}
-
-impl Lag2UD {
-    const IN: usize = 0;
-    const UP: usize = 1;
-    const DOWN: usize = 2;
-
-    fn update(&mut self, ctx: &ProcessCtx<'_>) {
-        let (lu, ld) = (ctx.ins.control(Self::UP), ctx.ins.control(Self::DOWN));
-        if lu != self.lag_u || ld != self.lag_d {
-            let sr = ctx.own.sample_rate as f32;
-            self.b1u = smoothing_coef(lu, sr);
-            self.b1d = smoothing_coef(ld, sr);
-            self.lag_u = lu;
-            self.lag_d = ld;
-        }
-    }
-}
-
-impl Unit for Lag2UD {
-    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let x = ctx.ins.control(Self::IN);
-        self.y1a = x;
-        self.y1b = x;
-        self.process(ctx)
-    }
-
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.update(ctx);
-        let (b1u, b1d) = (self.b1u, self.b1d);
-        let (mut y1a, mut y1b) = (self.y1a, self.y1b);
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                y1a = lag_ud_step(y1a, x, b1u, b1d);
-                y1b = lag_ud_step(y1b, y1a, b1u, b1d);
-                *o = y1b;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                y1a = lag_ud_step(y1a, x, b1u, b1d);
-                y1b = lag_ud_step(y1b, y1a, b1u, b1d);
-                *o = y1b;
-            }
-        }
-        self.y1a = ops::zapgremlins(y1a);
-        self.y1b = ops::zapgremlins(y1b);
-        DoneAction::Nothing
-    }
-}
-
-/// Constructor for [`Lag2UD`].
-pub struct Lag2UDCtor;
-
-impl UnitDef for Lag2UDCtor {
-    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.len() < 3 {
-            return Err(BuildError::WrongInputCount);
-        }
-        Ok(unit_spec(Lag2UD {
-            lag_u: -1.0,
-            lag_d: -1.0,
-            b1u: 0.0,
-            b1d: 0.0,
-            y1a: 0.0,
-            y1b: 0.0,
-            in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
-        }))
-    }
-}
-
-/// `Lag3UD.ar/kr(in, lagTimeU, lagTimeD)`: three [`LagUD`]s in series. Note: scsynth's third stage
-/// compares `y1a > y1b` (rather than `y1b > y1c`) when choosing its up/down coefficient - a quirk
-/// preserved here for bit-compatibility.
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct Lag3UD {
-    lag_u: f32,
-    lag_d: f32,
-    b1u: f32,
-    b1d: f32,
-    y1a: f32,
-    y1b: f32,
-    y1c: f32,
-    in_audio: u32,
-}
-
-impl Lag3UD {
-    const IN: usize = 0;
-    const UP: usize = 1;
-    const DOWN: usize = 2;
-
-    fn update(&mut self, ctx: &ProcessCtx<'_>) {
-        let (lu, ld) = (ctx.ins.control(Self::UP), ctx.ins.control(Self::DOWN));
-        if lu != self.lag_u || ld != self.lag_d {
-            let sr = ctx.own.sample_rate as f32;
-            self.b1u = smoothing_coef(lu, sr);
-            self.b1d = smoothing_coef(ld, sr);
-            self.lag_u = lu;
-            self.lag_d = ld;
-        }
-    }
-}
-
-impl Unit for Lag3UD {
-    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let x = ctx.ins.control(Self::IN);
-        self.y1a = x;
-        self.y1b = x;
-        self.y1c = x;
-        self.process(ctx)
-    }
-
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        self.update(ctx);
-        let (b1u, b1d) = (self.b1u, self.b1d);
-        let (mut y1a, mut y1b, mut y1c) = (self.y1a, self.y1b, self.y1c);
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                *o = lag3ud_step(&mut y1a, &mut y1b, &mut y1c, x, b1u, b1d);
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                *o = lag3ud_step(&mut y1a, &mut y1b, &mut y1c, x, b1u, b1d);
-            }
-        }
-        self.y1a = ops::zapgremlins(y1a);
-        self.y1b = ops::zapgremlins(y1b);
-        self.y1c = ops::zapgremlins(y1c);
-        DoneAction::Nothing
-    }
-}
-
-/// Constructor for [`Lag3UD`].
-pub struct Lag3UDCtor;
-
-impl UnitDef for Lag3UDCtor {
-    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.len() < 3 {
-            return Err(BuildError::WrongInputCount);
-        }
-        Ok(unit_spec(Lag3UD {
-            lag_u: -1.0,
-            lag_d: -1.0,
-            b1u: 0.0,
-            b1d: 0.0,
-            y1a: 0.0,
-            y1b: 0.0,
-            y1c: 0.0,
-            in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
+            _pad: 0,
         }))
     }
 }
