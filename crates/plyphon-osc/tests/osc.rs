@@ -425,6 +425,72 @@ fn n_mapa_dispatches_over_osc() {
     assert!(goertzel(&render(&mut world, SR as usize / 4), 440.0) > 0.01);
 }
 
+#[test]
+fn control_strings_map_buses() {
+    // As scsynth, through the root group to its synth's `freq`, which each synth resolves by name:
+    // "a100" maps it to silent audio bus 100, "c3" to control bus 3 at 220 Hz, and a bare "c" names
+    // bus -1 (`sc_atoi("")`), which unmaps it. `/s_new` shares `/n_set`'s values. An unknown name
+    // skips its value, and a channel past `freq`'s one, or past the message, is skipped.
+    let (mut d, mut controller, _nrt, mut world) = engine_1ch();
+    start_sine(&mut d, &mut controller);
+    let s = |s: &str| OscType::String(s.to_string());
+    let f = OscType::Float;
+    let (node, freq) = (OscType::Int(ROOT_GROUP_ID), s("freq"));
+    let c_set = vec![OscType::Int(3), OscType::Float(220.0)];
+    d.apply_bytes(&mut controller, &osc("/c_set", c_set))
+        .expect("/c_set");
+    let steps = [
+        (
+            "/n_set",
+            vec![node.clone(), freq.clone(), s("a100")],
+            440.0,
+            false,
+        ),
+        (
+            "/n_setn",
+            vec![node.clone(), freq.clone(), OscType::Int(1), s("c3")],
+            220.0,
+            true,
+        ),
+        (
+            "/n_set",
+            vec![node.clone(), freq.clone(), s("c")],
+            440.0,
+            true,
+        ),
+        (
+            "/n_set",
+            vec![node.clone(), s("nope"), f(1.0), freq.clone(), f(330.0)],
+            330.0,
+            true,
+        ),
+        (
+            "/n_setn",
+            vec![
+                node.clone(),
+                freq.clone(),
+                OscType::Int(2),
+                f(220.0),
+                f(550.0),
+            ],
+            220.0,
+            true,
+        ),
+        (
+            "/n_setn",
+            vec![node, freq, OscType::Int(3), f(440.0)],
+            440.0,
+            true,
+        ),
+    ];
+    for (addr, args, freq, sounding) in steps {
+        d.apply_bytes(&mut controller, &osc(addr, args))
+            .expect(addr);
+        let a = render(&mut world, SR as usize / 4);
+        assert_eq!(goertzel(&a[512..], freq) > 0.01, sounding, "{addr}");
+    }
+}
+
 /// Build a one-channel engine and a dispatcher, returning the controller the host lends per call.
 fn engine_1ch() -> (OscDispatcher, Controller, plyphon::Nrt, plyphon::World) {
     let (controller, nrt, world) = engine(Options {
@@ -569,7 +635,8 @@ fn n_setn_and_n_fill_set_control_ranges() {
     )
     .expect("/s_new");
 
-    // /n_setn by name: set the two partials to 300 and 500 in one contiguous range.
+    // /n_setn by name: `freq` spans one channel up to `freq2`, so only its 300 lands and the 500 past
+    // it is skipped (scsynth's `mNumChannels` bound, SC_Graph.cpp:829-837).
     d.apply_bytes(
         &mut controller,
         &osc(
@@ -588,11 +655,13 @@ fn n_setn_and_n_fill_set_control_ranges() {
     let a = render(&mut world, SR as usize / 2);
     assert!(
         goertzel(&a, 300.0) > 3.0 * goertzel(&a, 440.0)
-            && goertzel(&a, 500.0) > 3.0 * goertzel(&a, 660.0),
-        "n_setn should retune both partials to 300 and 500 Hz"
+            && goertzel(&a, 660.0) > 3.0 * goertzel(&a, 500.0),
+        "n_setn should retune only freq to 300 Hz"
     );
 
-    // /n_fill by index: fill the same range with 400, so both partials land on 400 Hz.
+    // /n_fill by index: fill the same range with 400, so both partials land on 400 Hz. scsynth then
+    // reads one more value and fills with it again, 0 at the message's end (SC_MiscCmds.cpp:610-621),
+    // so 400 goes twice.
     d.apply_bytes(
         &mut controller,
         &osc(
@@ -601,6 +670,7 @@ fn n_setn_and_n_fill_set_control_ranges() {
                 OscType::Int(1000),
                 OscType::Int(0),
                 OscType::Int(2),
+                OscType::Float(400.0),
                 OscType::Float(400.0),
             ],
         ),
@@ -683,21 +753,11 @@ fn s_noid_detaches_name_resolution() {
 
     d.apply_bytes(&mut controller, &osc("/s_noid", vec![OscType::Int(1000)]))
         .expect("/s_noid");
-    // By-name control resolution now fails (the def association is gone)...
+    // `/s_get` by name now fails (the def association is gone)...
+    let get = vec![OscType::Int(1000), OscType::String("freq".to_string())];
     assert!(
-        d.apply_bytes(
-            &mut controller,
-            &osc(
-                "/n_set",
-                vec![
-                    OscType::Int(1000),
-                    OscType::String("freq".to_string()),
-                    OscType::Float(330.0),
-                ],
-            )
-        )
-        .is_err(),
-        "/n_set by name should fail after /s_noid"
+        d.apply_bytes(&mut controller, &osc("/s_get", get)).is_err(),
+        "/s_get by name should fail after /s_noid"
     );
     // ...but the still-running node remains addressable by control index.
     d.apply_bytes(

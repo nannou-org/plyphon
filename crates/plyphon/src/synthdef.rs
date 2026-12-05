@@ -19,8 +19,8 @@ use plyphon_dsp::math;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_unit::error::BuildError;
 use plyphon_unit::graphdef::{
-    AudioParam, ConstructorUnit, ControlParam, GraphDef, LagParam, OutputWire, ParamSlot, UnitVtbl,
-    build_layout,
+    AudioParam, ConstructorUnit, ControlParam, GraphDef, LagParam, OutputWire, ParamSlot,
+    ParamSpec, UnitVtbl, build_layout,
 };
 use plyphon_unit::unit::demand::{BuiltDemandUnit, DemandVtbl, MAX_DEMAND_DEPTH, MAX_DEMAND_STATE};
 use plyphon_unit::unit::registry::{BuildContext, UnitRegistry};
@@ -387,6 +387,21 @@ impl SynthDef {
             })
             .collect();
 
+        // The named controls (scsynth's `ParamSpec`s), each spanning the params up to the next named
+        // one (SC_GraphDef.cpp:234-251).
+        let named: Vec<usize> = (0..num_params)
+            .filter(|&p| !self.params[p].name.is_empty())
+            .collect();
+        let param_specs: Vec<ParamSpec> = named
+            .iter()
+            .zip(named.iter().skip(1).copied().chain([num_params]))
+            .map(|(&p, end)| ParamSpec {
+                name: self.params[p].name.as_str().into(),
+                index: p as u32,
+                num_channels: (end - p) as u32,
+            })
+            .collect();
+
         // Pass 1: assign a wire to each (unit, output) of the *calc* units by rate. Audio outputs go
         // to audio wires (after the audio param wires); control/scalar outputs go to control wires
         // after the parameter and lag wires. Demand units get an empty slot so `outputs_plan` indexes.
@@ -714,6 +729,7 @@ impl SynthDef {
             trig_params.into_boxed_slice(),
             lag_params.into_boxed_slice(),
             param_slots.into_boxed_slice(),
+            param_specs.into_boxed_slice(),
             num_local_bufs,
             num_pool_slots as usize,
             num_params,

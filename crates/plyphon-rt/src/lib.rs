@@ -31,7 +31,9 @@ mod sched;
 pub mod tree;
 pub mod world;
 
-pub use command::{Command, CommandTime, Event, NodeNotify, Reply, TimedCommand, Trash};
+pub use command::{
+    Command, CommandTime, ControlRef, Event, NodeNotify, Reply, TimedCommand, Trash,
+};
 pub use graph::{AuxSlots, Graph};
 pub use nrt::Nrt;
 pub use options::{Options, ROOT_GROUP_ID};

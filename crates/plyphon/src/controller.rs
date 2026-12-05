@@ -30,7 +30,7 @@ use crate::synthdef::{SynthDef, SynthDefLibrary};
 use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::rate::RateInfo;
 use plyphon_dsp::stream::{StreamConsumer, StreamProducer, cue, cue_recording};
-use plyphon_rt::command::{Command, CommandTime, TimedCommand};
+use plyphon_rt::command::{Command, CommandTime, ControlRef, TimedCommand};
 use plyphon_rt::tree::AddAction;
 use plyphon_rt::{AuxSlots, Options};
 use plyphon_unit::error::BuildError;
@@ -521,7 +521,30 @@ impl Controller {
     /// Set control parameter `param` of node `node` to `value`, unmapping it from any bus (scsynth's
     /// `/n_set`).
     pub fn set_control(&mut self, node: i32, param: usize, value: f32) -> Result<(), QueueFull> {
-        self.send(Command::SetControl { node, param, value })
+        let control = ControlRef::Index(param);
+        self.send(Command::SetControl {
+            node,
+            control,
+            value,
+        })
+    }
+
+    /// Set channel `channel` of the control named `name` of node `node` (of each synth below it, for
+    /// a group) to `value`, unmapping it, in each synth whose def has that control and channel
+    /// (scsynth's `/n_set` by name).
+    pub fn set_named_control(
+        &mut self,
+        node: i32,
+        name: &str,
+        channel: usize,
+        value: f32,
+    ) -> Result<(), QueueFull> {
+        let control = ControlRef::Name(name.into(), channel);
+        self.send(Command::SetControl {
+            node,
+            control,
+            value,
+        })
     }
 
     /// Set control bus channel `bus` to `value` (scsynth's `/c_set`).
@@ -545,7 +568,22 @@ impl Controller {
         param: usize,
         bus: Option<u32>,
     ) -> Result<(), QueueFull> {
-        self.send(Command::MapControl { node, param, bus })
+        let control = ControlRef::Index(param);
+        self.send(Command::MapControl { node, control, bus })
+    }
+
+    /// Map channel `channel` of the control named `name` of node `node`, as
+    /// [`set_named_control`](Self::set_named_control) resolves it, to control `bus`, or unmap it
+    /// with `None` (scsynth's `/n_map` by name).
+    pub fn map_named_control(
+        &mut self,
+        node: i32,
+        name: &str,
+        channel: usize,
+        bus: Option<u32>,
+    ) -> Result<(), QueueFull> {
+        let control = ControlRef::Name(name.into(), channel);
+        self.send(Command::MapControl { node, control, bus })
     }
 
     /// Map `count` consecutive control parameters of `node` (from `param`) to consecutive control
@@ -573,7 +611,22 @@ impl Controller {
         param: usize,
         bus: Option<u32>,
     ) -> Result<(), QueueFull> {
-        self.send(Command::MapControlAudio { node, param, bus })
+        let control = ControlRef::Index(param);
+        self.send(Command::MapControlAudio { node, control, bus })
+    }
+
+    /// Map channel `channel` of the control named `name` of node `node`, as
+    /// [`set_named_control`](Self::set_named_control) resolves it, to audio `bus`, or unmap it with
+    /// `None` (scsynth's `/n_mapa` by name).
+    pub fn map_named_control_audio(
+        &mut self,
+        node: i32,
+        name: &str,
+        channel: usize,
+        bus: Option<u32>,
+    ) -> Result<(), QueueFull> {
+        let control = ControlRef::Name(name.into(), channel);
+        self.send(Command::MapControlAudio { node, control, bus })
     }
 
     /// Map `count` consecutive control parameters of `node` (from `param`) to consecutive audio
@@ -637,9 +690,11 @@ impl Controller {
                     // the def resident there needs slots.
                     aux: AuxSlots::new(pool_slots.get(def_id as usize).copied().unwrap_or(0)),
                 },
-                ControllerBatchCommand::SetControl { node, param, value } => {
-                    Command::SetControl { node, param, value }
-                }
+                ControllerBatchCommand::SetControl { node, param, value } => Command::SetControl {
+                    node,
+                    control: ControlRef::Index(param),
+                    value,
+                },
             };
             TimedCommand { time, command }
         }));
@@ -1087,7 +1142,11 @@ mod tests {
             _ => panic!("expected FreeNode first"),
         }
         match rx.pop().expect("second command present").command {
-            Command::SetControl { node, param, value } => {
+            Command::SetControl {
+                node,
+                control: ControlRef::Index(param),
+                value,
+            } => {
                 assert_eq!((node, param, value), (1001, 3, 0.5));
             }
             _ => panic!("expected SetControl second"),

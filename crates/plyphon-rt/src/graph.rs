@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use bytemuck::{cast_slice, cast_slice_mut};
 use rt_alloc::{Align64, Region, RtPool};
 
-use crate::command::Reply;
+use crate::command::{ControlRef, Reply};
 
 use plyphon_dsp::buffer::BufferTable;
 use plyphon_dsp::bus::Buses;
@@ -817,6 +817,14 @@ impl Graph {
             self.subsample_offset = 0.0;
         }
         ctor_ops
+    }
+
+    /// The param `control` names in this synth's def, if any.
+    pub(crate) fn control_param(&self, control: &ControlRef) -> Option<usize> {
+        match *control {
+            ControlRef::Index(param) => Some(param),
+            ControlRef::Name(ref name, channel) => self.def.named_param(name, channel),
+        }
     }
 
     /// Set control parameter `param` to `value` and unmap it (scsynth's `Graph_SetControl`). No-op if

@@ -76,6 +76,18 @@ pub struct LagParam {
     pub ctor_only: bool,
 }
 
+/// A named control (scsynth's `ParamSpec`): its name, its first param, and its channel count, the gap
+/// to the next named control's first param or to the def's last param.
+#[derive(Clone, Debug)]
+pub struct ParamSpec {
+    /// The control's name.
+    pub name: Box<str>,
+    /// Its first param.
+    pub index: u32,
+    /// Its param count.
+    pub num_channels: u32,
+}
+
 /// The control UGens at one place in a SynthDef's unit order (scsynth's `mUnits`): their params, as
 /// `[start, end)` ranges of the param lists, construct before constructor step `ctor_step` and calc
 /// before calc unit `calc_step`.
@@ -302,6 +314,8 @@ pub struct GraphDef {
     lag_params: Box<[LagParam]>,
     /// The control UGens' places in the SynthDef's unit order.
     param_slots: Box<[ParamSlot]>,
+    /// The named controls, by first param.
+    param_specs: Box<[ParamSpec]>,
     /// Number of graph-local buffers (`LocalBuf`) the def declares.
     num_local_bufs: usize,
     /// Number of units that allocate from the engine's pool at synth start (the length of each
@@ -339,6 +353,7 @@ impl GraphDef {
         trig_params: Box<[u32]>,
         lag_params: Box<[LagParam]>,
         param_slots: Box<[ParamSlot]>,
+        param_specs: Box<[ParamSpec]>,
         num_local_bufs: usize,
         num_pool_slots: usize,
         num_params: usize,
@@ -360,6 +375,7 @@ impl GraphDef {
             trig_params,
             lag_params,
             param_slots,
+            param_specs,
             num_local_bufs,
             num_pool_slots,
             num_params,
@@ -434,6 +450,13 @@ impl GraphDef {
     /// The control UGens' places in the SynthDef's unit order, in that order.
     pub fn param_slots(&self) -> &[ParamSlot] {
         &self.param_slots
+    }
+
+    /// The param of channel `channel` of the control named `name`, as scsynth's `Graph_SetControl`
+    /// by name resolves it (SC_Graph.cpp:829-837): `None` without such a control or channel.
+    pub fn named_param(&self, name: &str, channel: usize) -> Option<usize> {
+        let spec = self.param_specs.iter().find(|spec| &*spec.name == name)?;
+        (channel < spec.num_channels as usize).then(|| spec.index as usize + channel)
     }
 
     /// Number of graph-local buffers (`LocalBuf`) the def declares.

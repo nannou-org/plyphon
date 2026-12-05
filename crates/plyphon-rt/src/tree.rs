@@ -395,15 +395,27 @@ impl NodeTree {
         true
     }
 
-    /// Mutable access to the graph with client id `id`, if it is a synth.
-    pub(crate) fn synth_mut(&mut self, id: i32) -> Option<&mut Graph> {
-        let idx = *self.id_map.get(&id)?;
-        match &mut self.slots[idx as usize] {
-            Slot::Node(Node {
-                kind: NodeKind::Synth(graph),
-                ..
-            }) => Some(graph),
-            _ => None,
+    /// Apply `f` to node `id` if it is a synth, or to each synth below it in order if it is a group,
+    /// as scsynth's `Node_SetControl` and `Node_MapControl` recurse through groups
+    /// (SC_Node.cpp:200-252).
+    pub(crate) fn each_synth_mut(&mut self, id: i32, f: &mut impl FnMut(&mut Graph)) {
+        if let Some(&idx) = self.id_map.get(&id) {
+            self.each_synth_at(idx, f);
+        }
+    }
+
+    fn each_synth_at(&mut self, idx: u32, f: &mut impl FnMut(&mut Graph)) {
+        if let Slot::Node(Node {
+            kind: NodeKind::Synth(graph),
+            ..
+        }) = &mut self.slots[idx as usize]
+        {
+            return f(graph);
+        }
+        let mut cur = self.group_links(idx).0;
+        while let Some(child) = cur {
+            cur = self.node_next(child);
+            self.each_synth_at(child, f);
         }
     }
 
