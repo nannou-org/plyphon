@@ -143,16 +143,17 @@ fn median_rejects_impulsive_spikes() {
         "the input should carry 1.0 spikes"
     );
 
-    // Median(5) rejects the isolated spikes, leaving the 0.3 baseline.
-    let mut med_units = spiky;
-    med_units.push(UnitSpec::new(
-        "Median",
-        Rate::Audio,
-        vec![InputRef::Constant(5.0), u(2)],
-        1,
-    ));
-    med_units.push(out_unit(3));
-    let med = render(med_units, SR as usize / 4);
+    // Median(5) rejects the isolated spikes, leaving the 0.3 baseline. A length past the `int` range
+    // converts to x86's `INT_MIN`, so a window of 1 passes them.
+    let median = |len| {
+        let mut units = spiky.clone();
+        let input = vec![InputRef::Constant(len), u(2)];
+        units.push(UnitSpec::new("Median", Rate::Audio, input, 1));
+        units.push(out_unit(3));
+        render(units, SR as usize / 4)
+    };
+    assert_eq!(median(3e9), raw);
+    let med = median(5.0);
     // Skip the startup transient (the window seeds from the first sample, itself a spike).
     assert!(
         med[64..].iter().all(|&s| (0.25..0.35).contains(&s)),

@@ -156,6 +156,18 @@ fn xfade2_equal_power_crossfade() {
 }
 
 #[test]
+fn xfade2_kr_reads_control_rate_inputs() {
+    // At pan 1, `XFade2.kr(Line.kr(0, 0, 1), 0.25, 1)` passes 0.25, reading its inputs as scsynth's
+    // `ZIN` does (Oceanode's grain trigger `XFade2.kr(Dust.kr, Impulse.kr, pan)`).
+    let [zero, b, pan] = [0.0, 0.25, 1.0].map(InputRef::Constant);
+    let u = |unit| InputRef::Unit { unit, output: 0 };
+    let line = UnitSpec::new("Line", Rate::Control, vec![zero, zero, pan, zero], 1);
+    let fade = UnitSpec::new("XFade2", Rate::Control, vec![u(0), b, pan], 1);
+    let dc = UnitSpec::new("DC", Rate::Audio, vec![u(1)], 1);
+    assert_eq!(steady(vec![line, fade, dc, out1(2)], 1), [0.25]);
+}
+
+#[test]
 fn lin_xfade2_linear_crossfade() {
     // LinXFade2(DC(0), DC(1), pos): amp = pos*0.5+0.5; out = amp.
     let mk = |pos: f32| {

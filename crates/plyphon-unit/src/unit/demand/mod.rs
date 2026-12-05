@@ -102,11 +102,11 @@ pub const MAX_DEMAND_STATE: usize = 64;
 /// thread's stack, so compilation rejects deeper graphs (off-RT) to keep the recursion bounded.
 pub const MAX_DEMAND_DEPTH: usize = 16;
 
-/// Which side of scsynth's `inNumSamples` flag a pull is: produce the next value (`> 0`) or reset
-/// (`== 0`).
+/// Which side of scsynth's `inNumSamples` flag a pull is: produce the next value for the consumer's
+/// sample offset (`> 0`, 1-based) or reset (`== 0`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum Op {
-    Produce,
+    Produce(usize),
     Reset,
     /// Construct the unit (scsynth's `*_Ctor`), once, in the constructor pass.
     Init,
@@ -171,7 +171,8 @@ pub struct DemandVtbl {
     pub init: ResetFn,
     /// Resolved input sources, in order (constants, wires, or nested demand units).
     pub inputs: Box<[InputSource]>,
-    /// Byte offset of this unit's state within the demand-state span.
+    /// Byte offset of this unit's state within the demand-state span. Its last output (scsynth's
+    /// `OUT0(0)`) follows the state, as an `f32` at `state_offset + state_size`.
     pub state_offset: usize,
     /// Exactly `size_of::<T>()` - the bytes this unit's state occupies (`<= MAX_DEMAND_STATE`).
     pub state_size: usize,
@@ -285,6 +286,10 @@ pub struct DemandCtx<'a> {
     audio_wires: &'a [f32],
     control_wires: &'a [f32],
     block_size: usize,
+    /// The consumer's 1-based sample offset (scsynth's `inNumSamples`), 1 in a reset.
+    offset: usize,
+    /// The unit's output (`OUT0(0)`), as it stands.
+    out: f32,
     buffers: &'a mut BufferTable,
     local_bufs: LocalBufs<'a>,
     node_id: i32,
@@ -306,8 +311,9 @@ impl<'a> DemandCtx<'a> {
         matches!(self.inputs[k], InputSource::Demand(_))
     }
 
-    /// Demand the next value of input `k` (scsynth's `DEMANDINPUT_A`). A nested demand unit is pulled
-    /// recursively; a constant or wire input just returns its current value.
+    /// Demand the next value of input `k` (scsynth's `DEMANDINPUT_A` at this pull's offset). A nested
+    /// demand unit is pulled recursively; a constant or wire input returns its value, an audio wire
+    /// its sample at the offset.
     pub fn demand(&mut self, k: usize) -> f32 {
         match self.inputs[k] {
             // The recursive pull threads a fresh `DemandWorld` built from this ctx's own disjoint
@@ -329,19 +335,23 @@ impl<'a> DemandCtx<'a> {
                     fft: self.fft,
                 },
                 d as usize,
-                Op::Produce,
+                Op::Produce(self.offset),
             ),
             InputSource::Constant(v) => v,
             InputSource::Control(w) => self.control_wires[w as usize],
-            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size],
+            InputSource::Audio(w) => {
+                self.audio_wires[w as usize * self.block_size + self.offset - 1]
+            }
         }
     }
 
-    /// Reset input `k` (scsynth's `RESETINPUT`). Only demand-rate inputs carry state to reset; a
-    /// constant or wire input is a no-op.
-    pub fn reset(&mut self, k: usize) {
-        if let InputSource::Demand(d) = self.inputs[k] {
-            pull(
+    /// Reset input `k` (scsynth's `RESETINPUT`), returning its value as `DEMANDINPUT_A(k, 0)` reads
+    /// it: a demand unit's last output, or a constant or wire's value. Only demand-rate inputs carry
+    /// state to reset. An audio wire gives its first sample, where scsynth reads the one before its
+    /// buffer (undefined behaviour).
+    pub fn reset(&mut self, k: usize) -> f32 {
+        match self.inputs[k] {
+            InputSource::Demand(d) => pull(
                 self.plan,
                 &mut *self.arena,
                 self.audio_wires,
@@ -358,8 +368,17 @@ impl<'a> DemandCtx<'a> {
                 },
                 d as usize,
                 Op::Reset,
-            );
+            ),
+            InputSource::Constant(v) => v,
+            InputSource::Control(w) => self.control_wires[w as usize],
+            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size],
         }
+    }
+
+    /// Write the unit's output (scsynth's `OUT0(0) = value`) from a reset or constructor, where a
+    /// consumer resetting it reads it back.
+    pub fn set_output(&mut self, value: f32) {
+        self.out = value;
     }
 
     /// The flat buffer at `index`, if one is installed - for a demand-rate reader (`Dbufrd`).
@@ -469,6 +488,8 @@ fn pull(
     let aux = &mut above[..v.aux_size];
     let mut buf = StateBuf([0u8; MAX_DEMAND_STATE]);
     buf.0[..size].copy_from_slice(&arena[off..off + size]);
+    let out_bytes = off + size..off + size + 4;
+    let last = f32::from_ne_bytes(arena[out_bytes.clone()].try_into().unwrap_or_default());
     let out = {
         let mut ctx = DemandCtx {
             plan,
@@ -478,6 +499,11 @@ fn pull(
             audio_wires,
             control_wires,
             block_size,
+            offset: match op {
+                Op::Produce(offset) => offset,
+                _ => 1,
+            },
+            out: last,
             // Reborrow the world for this level; the inner `node_msgs` sink is reborrowed by value so
             // `DemandCtx` keeps a single lifetime while still being able to recurse.
             buffers: &mut *world.buffers,
@@ -489,18 +515,19 @@ fn pull(
             fft: world.fft,
         };
         match op {
-            Op::Produce => (v.produce)(&mut buf.0[..size], &mut ctx),
+            Op::Produce(_) => (v.produce)(&mut buf.0[..size], &mut ctx),
             Op::Reset => {
                 (v.reset)(&mut buf.0[..size], &mut ctx);
-                0.0
+                ctx.out
             }
             Op::Init => {
                 (v.init)(&mut buf.0[..size], &mut ctx);
-                0.0
+                ctx.out
             }
         }
     };
     arena[off..off + size].copy_from_slice(&buf.0[..size]);
+    arena[out_bytes].copy_from_slice(&out.to_ne_bytes());
     out
 }
 
@@ -538,8 +565,9 @@ impl<'a> DemandAccess<'a> {
         }
     }
 
-    /// Pull the next value of demand unit `unit`, threading the consumer's [`DemandWorld`] reach.
-    pub fn produce(&mut self, world: &mut DemandWorld<'_, '_>, unit: usize) -> f32 {
+    /// Pull the next value of demand unit `unit` for the consumer's 1-based sample `offset`,
+    /// threading the consumer's [`DemandWorld`] reach.
+    pub fn produce(&mut self, world: &mut DemandWorld<'_, '_>, unit: usize, offset: usize) -> f32 {
         pull(
             self.plan,
             &mut *self.state,
@@ -548,7 +576,7 @@ impl<'a> DemandAccess<'a> {
             self.block_size,
             world,
             unit,
-            Op::Produce,
+            Op::Produce(offset),
         )
     }
 
@@ -581,10 +609,11 @@ impl<'a> DemandAccess<'a> {
     }
 }
 
-/// Demand the next value of a consumer's input `input` - scsynth's `DEMANDINPUT`. If the input is a
-/// demand source it is pulled (recursing through any nested sources); otherwise the input's current
-/// value is returned (a constant or wire behaves like a source that yields that value forever).
-/// Returns [`f32::NAN`] when a pulled source is exhausted.
+/// Demand the next value of a consumer's input `input` at its 1-based sample `offset` - scsynth's
+/// `DEMANDINPUT_A(input, offset)` (`DEMANDINPUT` is offset 1). If the input is a demand source it is
+/// pulled (recursing through any nested sources); otherwise the input's current value is returned,
+/// an audio input's at the offset (a constant or wire behaves like a source that yields that value
+/// forever). Returns [`f32::NAN`] when a pulled source is exhausted.
 ///
 /// Takes the [`Inputs`], [`DemandAccess`] and [`DemandWorld`] as separate borrows (the `io`-style
 /// free-fn convention) so a consumer can pull while it holds a `&mut` borrow of its output scratch -
@@ -594,9 +623,11 @@ pub fn demand_next(
     demand: &mut DemandAccess<'_>,
     world: &mut DemandWorld<'_, '_>,
     input: usize,
+    offset: usize,
 ) -> f32 {
     match ins.source(input) {
-        InputSource::Demand(d) => demand.produce(world, d as usize),
+        InputSource::Demand(d) => demand.produce(world, d as usize, offset),
+        InputSource::Audio(_) => ins.audio(input)[offset - 1],
         _ => ins.control(input),
     }
 }

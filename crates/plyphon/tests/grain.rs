@@ -250,6 +250,76 @@ fn grain_in_windows_the_input() {
     assert!(at > 0.02, "the windowed grains should sound");
 }
 
+/// Render `units` into `outs` channels over `frames`, host input channel `ch` (bus `outs + ch`)
+/// carrying `host(ch, frame)`.
+fn render_host(
+    units: Vec<UnitSpec>,
+    outs: usize,
+    frames: usize,
+    host: fn(usize, usize) -> f32,
+) -> Vec<f32> {
+    let (mut controller, _nrt, mut world) = engine(Options {
+        sample_rate: SR as f64,
+        output_channels: outs,
+        input_channels: 3,
+        ..Options::default()
+    });
+    controller.add_synthdef(SynthDef {
+        name: "g".to_string(),
+        params: vec![],
+        units,
+    });
+    controller
+        .synth_new("g", ROOT_GROUP_ID, AddAction::Tail)
+        .expect("synth_new");
+    let input: Vec<f32> = (0..frames * 3).map(|i| host(i % 3, i / 3)).collect();
+    let mut out = vec![0.0; frames * outs];
+    world.fill_duplex(&mut out, outs, &input, 3);
+    out
+}
+
+/// Frames 16, 17, 40, 48, 63, 64, 100, 150 and 191 (left, right) of a stereo `GrainIn` from compiled
+/// scsynth (ad64eee, harness dev-bufs/grains.cpp). Host channels: a trigger at 16 + 32m, `in` =
+/// `(k % 7 - 3) / 10` and `-1 + k / 128`, which one `Dseq([-1, 1/128, ch2], inf)` yields on
+/// envbufnum, dur and pan, pulled in that order at the trigger frame (`grain_in_at`,
+/// GrainUGens.cpp:152-159).
+#[test]
+fn grain_in_pulls_demand_inputs_like_scsynth() {
+    let mut units: Vec<_> = (0..3)
+        .map(|ch| UnitSpec::new("In", Rate::Audio, vec![c(2.0 + ch as f32)], 1))
+        .collect();
+    let seq = vec![c(f32::INFINITY), c(-1.0), c(0.0078125), u(2)];
+    units.push(UnitSpec::new("Dseq", Rate::Demand, seq, 1));
+    let ins = vec![u(0), u(3), u(1), u(3), u(3), c(64.0)];
+    units.push(UnitSpec::new("GrainIn", Rate::Audio, ins, 2));
+    let grain = |output| InputRef::Unit { unit: 4, output };
+    units.push(UnitSpec::new(
+        "Out",
+        Rate::Audio,
+        vec![c(0.0), grain(0), grain(1)],
+        0,
+    ));
+    let out = render_host(units, 2, 192, |ch, k| {
+        [
+            (k % 32 == 16) as u32 as f32,
+            ((k % 7) as f32 - 3.0) / 10.0,
+            -1.0 + k as f32 / 128.0,
+        ][ch]
+    });
+    let picks = [16, 17, 40, 48, 63, 64, 100, 150, 191];
+    let got: Vec<u32> = picks
+        .iter()
+        .flat_map(|&k| [0, 1].map(|o| out[2 * k + o].to_bits()))
+        .collect();
+    #[rustfmt::skip]
+    let expected = [
+        0xb6ea5bc5, 0xb538a88a, 0x00000000, 0x00000000, 0x3c0cf70e, 0x3a5e243c, 0x3cb661a2, 0x3b0ff977,
+        0xbd50506a, 0xbbc68df9, 0xbd11a0b2, 0xbb8ca095, 0xbd80b77a, 0xbc33fc76, 0x00000000, 0x00000000,
+        0xbe8f4dc3, 0xbdd4311b,
+    ];
+    assert_eq!(got, expected);
+}
+
 #[test]
 fn grain_buf_plays_windowed_buffer_grains() {
     // A 4800-frame buffer holding 44 seamless cycles is a 440 Hz loop; GrainBuf reads it at rate 1

@@ -237,7 +237,7 @@ impl DemandEnvGen {
     }
 
     /// Demand input `k` for sample `i` of an audio-rate-gated calc (scsynth's `DEMANDINPUT_A(k, i +
-    /// 1)`): an audio-rate input reads sample `i`, any other input is demanded.
+    /// 1)`).
     fn demand_at(
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
@@ -245,11 +245,7 @@ impl DemandEnvGen {
         k: usize,
         i: usize,
     ) -> f32 {
-        if ins.rate(k) == Rate::Audio {
-            ins.audio(k)[i]
-        } else {
-            demand_next(ins, demand, world, k)
-        }
+        demand_next(ins, demand, world, k, i + 1)
     }
 
     /// Sample `i` of a per-sample input (scsynth's `ZXP` over the input), which is audio-rate when
@@ -292,7 +288,7 @@ impl DemandEnvGen {
                 demand_reset(ins, demand, &mut world, Self::SHAPE);
                 demand_reset(ins, demand, &mut world, Self::CURVE);
                 // A reset of at most 1 discards the first level; above 1 it jumps to it.
-                let first = demand_next(ins, demand, &mut world, Self::LEVEL);
+                let first = demand_next(ins, demand, &mut world, Self::LEVEL, 1);
                 if zreset > 1.0 {
                     level = first as f64;
                 }
@@ -309,7 +305,7 @@ impl DemandEnvGen {
                         DoneAction::from_code(ins.control(Self::DONE_ACTION)),
                     );
                 } else {
-                    let dur = demand_next(ins, demand, &mut world, Self::DUR);
+                    let dur = demand_next(ins, demand, &mut world, Self::DUR, 1);
                     if dur.is_nan() {
                         release = true;
                         running = false;
@@ -318,17 +314,17 @@ impl DemandEnvGen {
                         phase = ((dur * ins.control(Self::TIME_SCALE)) as f64 * sample_rate
                             + phase as f64) as f32;
                     }
-                    let fshape = demand_next(ins, demand, &mut world, Self::SHAPE);
+                    let fshape = demand_next(ins, demand, &mut world, Self::SHAPE, 1);
                     shape = if fshape.is_nan() {
                         self.shape
                     } else {
                         fshape as i32
                     };
-                    curve = demand_next(ins, demand, &mut world, Self::CURVE) as f64;
+                    curve = demand_next(ins, demand, &mut world, Self::CURVE, 1) as f64;
                     if curve.is_nan() {
                         curve = self.curve;
                     }
-                    let end = demand_next(ins, demand, &mut world, Self::LEVEL);
+                    let end = demand_next(ins, demand, &mut world, Self::LEVEL, 1);
                     self.begin_segment(
                         ins,
                         dur,
@@ -470,7 +466,7 @@ impl Unit for DemandEnvGen {
                 rgen: &mut *ctx.rgen,
                 fft: ctx.fft,
             };
-            demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::LEVEL) as f64
+            demand_next(&ctx.ins, &mut ctx.demand, &mut world, Self::LEVEL, 1) as f64
         };
         self.level = if first.is_nan() { 0.0 } else { first };
         self.end_level = self.level;

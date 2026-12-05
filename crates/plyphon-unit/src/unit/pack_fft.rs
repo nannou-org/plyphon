@@ -63,7 +63,7 @@ fn pull(ctx: &mut ProcessCtx<'_>, input: i64) -> Option<f32> {
         rgen: &mut *ctx.rgen,
         fft: ctx.fft,
     };
-    Some(demand_next(&ctx.ins, &mut ctx.demand, &mut world, input))
+    Some(demand_next(&ctx.ins, &mut ctx.demand, &mut world, input, 1))
 }
 
 /// Run `write` on the chain buffer's packed spectrum, looked up afresh: a pull between two writes

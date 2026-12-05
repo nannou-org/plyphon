@@ -8,6 +8,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
 
@@ -67,8 +68,10 @@ impl Median {
 
 impl Unit for Median {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // scsynth's `Median_Ctor`: `sc_clip((int)ZIN0(0), 1, kMAXMEDIANSIZE)`.
-        self.size = (ctx.ins.control(Self::LENGTH) as i32).clamp(1, MAX_MEDIAN as i32) as u32;
+        // `Median_Ctor`'s `sc_clip((int)ZIN0(0), 1, kMAXMEDIANSIZE)` (`FilterUGens.cpp:2629`). A NaN
+        // or out-of-range length converts with undefined behaviour in scsynth; plyphon takes x86's
+        // `INT_MIN`, so 1.
+        self.size = cvtt(ctx.ins.control(Self::LENGTH)).clamp(1, MAX_MEDIAN as i32) as u32;
         // Seed the window with the first input, ages ascending (scsynth's `Median_InitMedian`).
         let v = ctx.ins.control(Self::IN);
         for i in 0..self.size as usize {
@@ -79,7 +82,7 @@ impl Unit for Median {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             *o = self.insert(x);
         }
         DoneAction::Nothing

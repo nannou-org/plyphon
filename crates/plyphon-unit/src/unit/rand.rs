@@ -17,6 +17,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::demand::{DemandWorld, demand_next};
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::trigger::sig;
 use crate::unit::{BuiltUnit, DoneAction, Outputs, ProcessCtx, Unit, unit_spec};
@@ -501,8 +502,9 @@ impl Unit for RandSeed {
         for i in 0..frames {
             let t = trig.at(i);
             if self.prev_trig <= 0.0 && t > 0.0 {
-                // The seed input truncates to an `i32` and re-seeds the stream as scsynth's
-                // `RGen::init` does, so a given seed restarts the sequence the server gives it.
+                // The seed input truncates to an `i32` (x86's `INT_MIN` for NaN or past `i32`) and
+                // re-seeds the stream as scsynth's `RGen::init` does, so a given seed restarts the
+                // sequence the server gives it.
                 let mut world = DemandWorld {
                     buffers,
                     local_bufs,
@@ -512,8 +514,9 @@ impl Unit for RandSeed {
                     rgen,
                     fft,
                 };
-                let seed = demand_next(ins, demand, &mut world, 1);
-                rgen.init(seed as i32 as u32);
+                // `DEMANDINPUT_A(1, inNumSamples)`: the block's length, whatever the trigger's sample.
+                let seed = demand_next(ins, demand, &mut world, 1, frames);
+                rgen.init(cvtt(seed) as u32);
             }
             self.prev_trig = t;
         }

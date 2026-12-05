@@ -8,14 +8,13 @@
 //! one biquad ([`Beq`]) and differ in how [`BeqKind`] derives the coefficients - the RBJ
 //! audio-EQ-cookbook formulas - and in a few details of their audio-rate calcs.
 //!
-//! `Formlet` and `MidEQ` derive their `f64` coefficients from their parameters once per block,
-//! recomputing only on a change - plyphon's block-rate convention, which differs from scsynth in
-//! the block after a change of a control-rate parameter (scsynth ramps the coefficients across it)
-//! and for audio-rate parameters (read at the block's first sample). The BEQSuite follows scsynth's
-//! calcs exactly, ramps and audio-rate variants included. All flush their feedback state with the
-//! shared `zap`.
+//! As scsynth's calcs, `Formlet` and `MidEQ` read their parameters once per block and, in a block
+//! whose parameters changed, move their `f64` coefficients from the old to the new values every
+//! three samples (`mFilterLoops`). The BEQSuite follows scsynth's calcs exactly, ramps and audio-rate
+//! variants included. All but `Formlet`, whose calcs store their state as computed, flush their
+//! feedback state with the shared `zap`.
 
-use core::f64::consts::{LN_10, TAU};
+use core::f64::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -40,21 +39,24 @@ fn resonator_coefs(r: f64, ffreq: f64) -> (f64, f64) {
 /// `Formlet.ar(in, freq, attacktime, decaytime)`: a resonant formant filter - a decay resonator at
 /// `freq` minus an attack resonator at `freq`, so the response rings up over `attacktime` and out over
 /// `decaytime`. A short `attacktime` gives a sharp onset.
+///
+/// As scsynth's `Formlet_next` (`FilterUGens.cpp:2858`), a block whose parameters changed ramps the
+/// coefficients every three samples; at one sample per block and in the constructor, `Formlet_next_1`
+/// (`FilterUGens.cpp:2941`) takes the new coefficients at once.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Formlet {
+    /// `b01, b02, b11, b12`.
+    coefs: [f64; 4],
     y01: f64,
     y02: f64,
-    b01: f64,
-    b02: f64,
     y11: f64,
     y12: f64,
-    b11: f64,
-    b12: f64,
     freq: f32,
     attack: f32,
     decay: f32,
-    _pad: u32,
+    /// `1` when the unit computes one sample per block (`mBufLength == 1`).
+    one: u32,
 }
 
 impl Formlet {
@@ -62,42 +64,55 @@ impl Formlet {
     const FREQ: usize = 1;
     const ATTACK: usize = 2;
     const DECAY: usize = 3;
-}
 
-impl Unit for Formlet {
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+    /// `Formlet_next` over `loops` steps of three samples and `remain` more, or `Formlet_next_1` if
+    /// `next_1`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, next_1: bool, loops: usize, remain: usize) {
         let freq = ctx.ins.control(Self::FREQ);
         let attack = ctx.ins.control(Self::ATTACK);
         let decay = ctx.ins.control(Self::DECAY);
+        let mut b = self.coefs;
+        let mut slope: Option<[f64; 4]> = None;
         if freq != self.freq || attack != self.attack || decay != self.decay {
             let sr = ctx.own.sample_rate;
             let ffreq = freq as f64 * ctx.own.radians_per_sample;
             let (b01, b02) = resonator_coefs(decay_coef(decay, sr), ffreq);
             let (b11, b12) = resonator_coefs(decay_coef(attack, sr), ffreq);
-            self.b01 = b01;
-            self.b02 = b02;
-            self.b11 = b11;
-            self.b12 = b12;
-            self.freq = freq;
-            self.attack = attack;
-            self.decay = decay;
+            let next = [b01, b02, b11, b12];
+            let filter_slope = if loops == 0 { 0.0 } else { 1.0 / loops as f64 };
+            slope = Some(core::array::from_fn(|k| (next[k] - b[k]) * filter_slope));
+            if next_1 {
+                b = next;
+            }
+            (self.coefs, self.freq, self.attack, self.decay) = (next, freq, attack, decay);
         }
-        let (b01, b02, b11, b12) = (self.b01, self.b02, self.b11, self.b12);
         let (mut y01, mut y02, mut y11, mut y12) = (self.y01, self.y02, self.y11, self.y12);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        let samples = ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN));
+        for (i, (o, &x)) in samples.enumerate().take(loops * 3 + remain) {
             let ain = x as f64;
-            let y00 = ain + b01 * y01 + b02 * y02;
-            let y10 = ain + b11 * y11 + b12 * y12;
+            let y00 = ain + b[0] * y01 + b[1] * y02;
+            let y10 = ain + b[2] * y11 + b[3] * y12;
             *o = (0.25 * ((y00 - y02) - (y10 - y12))) as f32;
-            y02 = y01;
-            y01 = y00;
-            y12 = y11;
-            y11 = y10;
+            (y02, y01, y12, y11) = (y01, y00, y11, y10);
+            if let Some(slope) = slope.filter(|_| i % 3 == 2 && i < loops * 3) {
+                b = core::array::from_fn(|k| b[k] + slope[k]);
+            }
         }
-        self.y01 = zap(y01);
-        self.y02 = zap(y02);
-        self.y11 = zap(y11);
-        self.y12 = zap(y12);
+        // scsynth's `Formlet` calcs store their state without `zapgremlins`.
+        (self.y01, self.y02, self.y11, self.y12) = (y01, y02, y11, y12);
+    }
+}
+
+impl Unit for Formlet {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        // `Formlet_Ctor` runs `Formlet_next_1(unit, 1)` at either rate.
+        self.next(ctx, true, 0, 1);
+        DoneAction::Nothing
+    }
+
+    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        let len = ctx.outs.audio(0).len();
+        self.next(ctx, self.one != 0, len / 3, len % 3);
         DoneAction::Nothing
     }
 }
@@ -110,19 +125,17 @@ impl UnitDef for FormletCtor {
         if ctx.input_rates.len() < 4 {
             return Err(BuildError::WrongInputCount);
         }
+        let one = ctx.rate != Rate::Audio || ctx.audio.block_size == 1;
         Ok(unit_spec(Formlet {
+            coefs: [0.0; 4],
             y01: 0.0,
             y02: 0.0,
-            b01: 0.0,
-            b02: 0.0,
             y11: 0.0,
             y12: 0.0,
-            b11: 0.0,
-            b12: 0.0,
-            freq: f32::NAN, // force coefficient computation on the first block
+            freq: f32::NAN, // scsynth's `uninitializedControl`
             attack: f32::NAN,
             decay: f32::NAN,
-            _pad: 0,
+            one: one as u32,
         }))
     }
 }
@@ -130,14 +143,17 @@ impl UnitDef for FormletCtor {
 /// `MidEQ.ar(in, freq, rq, db)`: a parametric peaking EQ - boosts (or, for negative `db`, cuts) a band
 /// of width `rq` (reciprocal Q) centred on `freq` by `db` decibels, leaving the rest of the spectrum
 /// flat. `db = 0` passes the signal through unchanged.
+///
+/// As scsynth's `MidEQ_next` (`FilterUGens.cpp:2557`), a block whose parameters changed ramps the
+/// coefficients every three samples, so at one sample per block and in the constructor (whose sample
+/// passes the input, the coefficients starting at 0) the new coefficients apply from the next block.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct MidEQ {
     y1: f64,
     y2: f64,
-    a0: f64,
-    b1: f64,
-    b2: f64,
+    /// `a0, b1, b2`.
+    coefs: [f64; 3],
     freq: f32,
     bw: f32,
     db: f32,
@@ -156,28 +172,35 @@ impl Unit for MidEQ {
         let freq = ctx.ins.control(Self::FREQ);
         let bw = ctx.ins.control(Self::RQ);
         let db = ctx.ins.control(Self::DB);
+        let len = ctx.outs.audio(0).len();
+        let loops = len / 3;
+        let mut coefs = self.coefs;
+        let mut slope: Option<[f64; 3]> = None;
         if freq != self.freq || bw != self.bw || db != self.db {
-            let amp = math::exp(db as f64 * (LN_10 / 20.0)) - 1.0; // sc_dbamp(db) - 1
+            // `sc_dbamp(db) - 1.0f` is float.
+            let amp = (math::powf(10.0f32, db * 0.05) - 1.0) as f64;
             let pfreq = freq as f64 * ctx.own.radians_per_sample;
             let pbw = bw as f64 * pfreq * 0.5;
             let c = 1.0 / math::tan(pbw);
             let d = 2.0 * math::cos(pfreq);
             let a0 = 1.0 / (1.0 + c);
-            self.b1 = c * d * a0;
-            self.b2 = (1.0 - c) * a0;
-            self.a0 = a0 * amp;
-            self.freq = freq;
-            self.bw = bw;
-            self.db = db;
+            let next = [a0 * amp, c * d * a0, (1.0 - c) * a0];
+            let filter_slope = if loops == 0 { 0.0 } else { 1.0 / loops as f64 };
+            slope = Some(core::array::from_fn(|k| {
+                (next[k] - coefs[k]) * filter_slope
+            }));
+            (self.coefs, self.freq, self.bw, self.db) = (next, freq, bw, db);
         }
-        let (a0, b1, b2) = (self.a0, self.b1, self.b2);
         let (mut y1, mut y2) = (self.y1, self.y2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        let samples = ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN));
+        for (i, (o, &x)) in samples.enumerate() {
             let zin = x as f64;
-            let y0 = zin + b1 * y1 + b2 * y2;
-            *o = (zin + a0 * (y0 - y2)) as f32;
-            y2 = y1;
-            y1 = y0;
+            let y0 = zin + coefs[1] * y1 + coefs[2] * y2;
+            *o = (zin + coefs[0] * (y0 - y2)) as f32;
+            (y2, y1) = (y1, y0);
+            if let Some(slope) = slope.filter(|_| i % 3 == 2 && i < loops * 3) {
+                coefs = core::array::from_fn(|k| coefs[k] + slope[k]);
+            }
         }
         self.y1 = zap(y1);
         self.y2 = zap(y2);
@@ -196,10 +219,8 @@ impl UnitDef for MidEQCtor {
         Ok(unit_spec(MidEQ {
             y1: 0.0,
             y2: 0.0,
-            a0: 0.0,
-            b1: 0.0,
-            b2: 0.0,
-            freq: f32::NAN, // force coefficient computation on the first block
+            coefs: [0.0; 3],
+            freq: f32::NAN, // scsynth's `uninitializedControl`
             bw: f32::NAN,
             db: f32::NAN,
             _pad: 0,
