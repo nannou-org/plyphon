@@ -6,14 +6,13 @@
 //! into [`InputRef::Param`]. The remaining UGens are renumbered and emitted as a plyphon
 //! [`SynthDef`], carrying their calculation rate (so audio- and control-rate UGens both load).
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use hashbrown::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::synthdef::{InputRef, Param, SynthDef, UnitSpec};
+use crate::synthdef::{InputRef, Param, ParamName, SynthDef, UnitSpec};
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
 
@@ -77,21 +76,24 @@ fn rate(rate: scgf::Rate) -> Rate {
 }
 
 fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
-    // Map each control UGen output to its parameter index (and capture the output's rate, so an
-    // `AudioControl`'s audio-rate outputs become audio-rate params), and renumber the surviving UGens.
+    // Map each control UGen output to its parameter index (and capture the UGen's rate, so an
+    // `AudioControl`'s outputs become audio-rate params, and its place among the surviving UGens,
+    // where it runs), and renumber the surviving UGens.
     let mut param_of: HashMap<(u32, u32), u32> = HashMap::new();
     let mut param_rate: HashMap<u32, Rate> = HashMap::new();
     let mut param_trig: HashSet<u32> = HashSet::new();
     let mut param_lag: HashMap<u32, f32> = HashMap::new();
+    let mut param_channel: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut remap: Vec<Option<u32>> = vec![None; def.ugens.len()];
     let mut next = 0u32;
     for (i, ugen) in def.ugens.iter().enumerate() {
         if is_control(&ugen.name) {
-            for (output, &out_rate) in ugen.outputs.iter().enumerate() {
+            for output in 0..ugen.outputs.len() {
                 let param = ugen.special_index as i64 + output as i64;
                 if param >= 0 {
                     param_of.insert((i as u32, output as u32), param as u32);
-                    param_rate.insert(param as u32, rate(out_rate));
+                    param_rate.insert(param as u32, rate(ugen.rate));
+                    param_channel.insert(param as u32, (output as u32, next));
                     if ugen.name == "TrigControl" {
                         param_trig.insert(param as u32);
                     }
@@ -116,7 +118,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
         .iter()
         .enumerate()
         .map(|(i, &default)| Param {
-            name: String::new(),
+            names: Vec::new(),
             default,
             rate: param_rate
                 .get(&(i as u32))
@@ -124,16 +126,20 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
                 .unwrap_or(Rate::Control),
             is_trig: param_trig.contains(&(i as u32)),
             lag: param_lag.get(&(i as u32)).copied(),
+            channel: param_channel.get(&(i as u32)).map_or(0, |c| c.0),
+            position: param_channel.get(&(i as u32)).map_or(0, |c| c.1),
         })
         .collect();
+    // Each named control in the def's order; only a name's first resolves, even when it lies past
+    // the params (SC_GraphDef.cpp:227-230, HashTable.h:90-111).
+    let mut seen = HashSet::new();
     for named in &def.param_names {
+        let resolves = seen.insert(named.name.as_str());
         if let Some(param) = params.get_mut(named.index as usize) {
-            param.name = named.name.clone();
-        }
-    }
-    for (i, param) in params.iter_mut().enumerate() {
-        if param.name.is_empty() {
-            param.name = format!("param{i}");
+            param.names.push(ParamName {
+                name: named.name.clone(),
+                resolves,
+            });
         }
     }
 

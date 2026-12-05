@@ -123,32 +123,42 @@ fn n_mapa_reads_an_audio_bus_as_in_feedback_does() {
             ),
         ],
     };
-    // As compiled scsynth: a writer after the reader is read a block late. One before it is read at
-    // once and marks the bus used, so once it runs after the reader again the bus reads as silence
-    // for a block. The last write is still read the block after. Unmapped reads the value again.
+    // Output 1 of a two-output `AudioControl`, as compiled scsynth: a writer after it is read a block
+    // late, one before it at once, marking the bus used so the next late read is silence unless a new
+    // map of output 0 clears the mark. The last write is read the block after; unmapped reads 0.3.
+    let mut ac = audio_param_def();
+    ac.params.push(Param {
+        channel: 1,
+        ..Param::audio("b", 0.3)
+    });
+    ac.units[0].inputs[1] = InputRef::Param(1);
     for reblock in [None, Some(16)] {
         let (mut controller, _nrt, mut world) = engine(opts());
         controller.add_synthdef(writer.clone());
-        controller.add_synthdef_rate(audio_param_def(), reblock, 1);
+        controller.add_synthdef_rate(ac.clone(), reblock, 1);
         let ac = controller
             .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
             .unwrap();
         let w = controller
             .synth_new("writer", ROOT_GROUP_ID, AddAction::Tail)
             .unwrap();
-        controller.map_control_audio(ac, 0, Some(1)).unwrap();
+        controller.map_control_audio(ac, 1, Some(1)).unwrap();
         let mut firsts = vec![];
-        for b in 0..8 {
+        for b in 0..9 {
             controller.set_control(w, 0, b as f32 + 1.0).unwrap();
             match b {
-                2 => controller.move_node(w, ac, AddAction::Before).unwrap(),
+                2 | 4 => controller.move_node(w, ac, AddAction::Before).unwrap(),
                 3 => controller.move_node(w, ac, AddAction::After).unwrap(),
-                5 => controller.free(w).unwrap(),
-                7 => controller.map_control_audio(ac, 0, None).unwrap(),
+                5 => {
+                    controller.move_node(w, ac, AddAction::After).unwrap();
+                    controller.map_control_audio(ac, 0, Some(3)).unwrap();
+                }
+                6 => controller.free(w).unwrap(),
+                8 => controller.map_control_audio(ac, 1, None).unwrap(),
                 _ => {}
             }
             firsts.push(one(&mut world));
         }
-        assert_eq!(firsts, [0.0, 1.0, 3.0, 0.0, 4.0, 5.0, 0.0, 0.3]);
+        assert_eq!(firsts, [0.0, 1.0, 3.0, 0.0, 5.0, 5.0, 6.0, 0.0, 0.3]);
     }
 }

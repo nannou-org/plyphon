@@ -22,7 +22,8 @@
 //!
 //! OSC handling is strictly control-side; the audio thread is never involved. `/s_new`, `/n_set`,
 //! `/n_setn`, `/n_fill`, `/n_map`, and `/s_get` accept a string control name, resolved against the
-//! node's SynthDef, so the dispatcher tracks which definition each node was created from.
+//! node's SynthDef, so the dispatcher tracks which definition each node was created from. A
+//! `"c<n>"`/`"a<n>"` value in `/s_new`, `/n_set` or `/n_setn` maps the control to bus `n`.
 //!
 //! Commands about the *connection* rather than the engine - `/notify` (a client's per-connection
 //! subscription to node notifications), `/quit`, `/dumpOSC`, `/version` - are deliberately *not*
@@ -72,9 +73,12 @@ extern crate alloc;
 
 pub mod args;
 pub mod encode;
+mod msg;
 pub mod score;
 
-pub use args::{bus_index, count_arg, float_arg, index_arg, int_arg, last_blob, map_bus, str_arg};
+pub use args::{
+    bus_index, count_arg, float_arg, index_arg, int_arg, last_blob, map_bus, str_arg, string_bus,
+};
 pub use encode::{
     encode_event, encode_node_info, encode_node_msg, encode_rt_memory, encode_status,
     encode_synced, encode_trigger, node_info_args,
@@ -88,6 +92,7 @@ use alloc::vec::Vec;
 
 use hashbrown::HashMap;
 
+use msg::{Control, MsgIter, Op};
 use plyphon::controller::{GroupNewError, SynthNewError};
 use plyphon::synthdef::read::ReadError;
 use plyphon::{
@@ -742,9 +747,13 @@ impl OscDispatcher {
                 let Some((def, index, left)) = &mut self.dump_controls else {
                     return true;
                 };
-                let label = controller.synthdef(def).and_then(|d| d.params.get(*index));
+                let label = controller
+                    .synthdef(def)
+                    .and_then(|d| d.params.get(*index))
+                    .and_then(|p| p.names.last())
+                    .map(|n| n.name.as_str());
                 match label {
-                    Some(param) => text.push_str(&alloc::format!(" {}: ", param.name)),
+                    Some(name) => text.push_str(&alloc::format!(" {name}: ")),
                     None => text.push(' '),
                 }
                 match map {
@@ -1454,16 +1463,19 @@ impl OscDispatcher {
         controller.free_all_defs().map_err(|_| OscError::QueueFull)
     }
 
+    /// `/s_new defName nodeID addAction target (control, value)...` (SC_MiscCmds.cpp:711-781), its
+    /// controls applied as `Graph_Ctor` reads them.
     fn s_new(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        if args.len() < 4 {
-            return Err(OscError::BadArguments(
-                "s_new expects name, id, addAction, target",
-            ));
-        }
-        let name = str_arg(&args[0])?.to_string();
-        let id = int_arg(&args[1])?;
-        let action = add_action(int_arg(&args[2])?)?;
-        let target = int_arg(&args[3])?;
+        let data = msg::data(args);
+        let mut msg = MsgIter::new(&data);
+        let name = msg
+            .gets()
+            .and_then(|name| core::str::from_utf8(name).ok())
+            .ok_or(OscError::BadArguments("s_new expects a def name"))?
+            .to_string();
+        let id = msg.geti();
+        let action = add_action(msg.geti())?;
+        let target = msg::node(&mut msg)?;
 
         let id = if id < 0 {
             controller
@@ -1475,13 +1487,15 @@ impl OscDispatcher {
                 .map_err(OscError::SynthNew)?;
             id
         };
-        self.node_defs.insert(id, name.clone());
-        self.apply_controls(controller, id, Some(&name), &args[4..])
+        self.node_defs.insert(id, name);
+        msg::set(&mut msg, true, &mut |c, i, op| {
+            control_op(controller, id, c, i, op)
+        })
     }
 
-    /// `/s_noid <nodeID>...`: detach each node's def tracking so it is no longer addressed by control
-    /// *name* (partial vs scsynth: the node keeps running and stays reachable by control *index*,
-    /// since plyphon does not reassign a hidden id).
+    /// `/s_noid <nodeID>...`: detach each node's def tracking, so `/s_get` and `/s_getn` no longer
+    /// resolve its controls by name (partial vs scsynth: the node keeps running and stays reachable
+    /// by its id, since plyphon does not reassign a hidden id).
     fn s_noid(&mut self, args: &[OscType]) -> Result<(), OscError> {
         for arg in args {
             let node = int_arg(arg)?;
@@ -1491,63 +1505,32 @@ impl OscDispatcher {
     }
 
     fn n_set(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_set expects a node"))?,
-        )?;
-        self.apply_controls(controller, node, None, &args[1..])
+        let data = msg::data(args);
+        let mut msg = MsgIter::new(&data);
+        let node = msg::node(&mut msg)?;
+        msg::set(&mut msg, false, &mut |c, i, op| {
+            control_op(controller, node, c, i, op)
+        })
     }
 
     /// `/n_setn nodeID (control, count, value...)...`: set contiguous ranges of a node's controls.
     fn n_setn(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_setn expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        let mut i = 0;
-        while i < rest.len() {
-            let start = self.control_index(controller, node, &rest[i])?;
-            let count = count_arg(rest.get(i + 1))?;
-            i += 2;
-            if i + count > rest.len() {
-                return Err(OscError::BadArguments(
-                    "n_setn value count exceeds arguments",
-                ));
-            }
-            for (j, arg) in rest[i..i + count].iter().enumerate() {
-                controller
-                    .set_control(node, start + j, float_arg(arg)?)
-                    .map_err(|_| OscError::QueueFull)?;
-            }
-            i += count;
-        }
-        Ok(())
+        let data = msg::data(args);
+        let mut msg = MsgIter::new(&data);
+        let node = msg::node(&mut msg)?;
+        msg::setn(&mut msg, &mut |c, i, op| {
+            control_op(controller, node, c, i, op)
+        })
     }
 
     /// `/n_fill nodeID (control, count, value)...`: fill contiguous ranges of a node's controls.
     fn n_fill(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_fill expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        if !rest.len().is_multiple_of(3) {
-            return Err(OscError::BadArguments(
-                "n_fill expects control/count/value triples",
-            ));
-        }
-        for triple in rest.chunks_exact(3) {
-            let start = self.control_index(controller, node, &triple[0])?;
-            let count = count_arg(Some(&triple[1]))?;
-            let value = float_arg(&triple[2])?;
-            for j in 0..count {
-                controller
-                    .set_control(node, start + j, value)
-                    .map_err(|_| OscError::QueueFull)?;
-            }
-        }
-        Ok(())
+        let data = msg::data(args);
+        let mut msg = MsgIter::new(&data);
+        let node = msg::node(&mut msg)?;
+        msg::fill(&mut msg, &mut |c, i, op| {
+            control_op(controller, node, c, i, op)
+        })
     }
 
     fn n_free(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
@@ -2159,15 +2142,25 @@ impl OscDispatcher {
                     *last_def = Some(name);
                     false
                 }
-                Reply::QueryTreeControl { index, value } => {
+                Reply::QueryTreeControl { index, value, map } => {
                     let token = last_def
                         .as_deref()
                         .and_then(|d| controller.synthdef(d))
                         .and_then(|def| def.params.get(index as usize))
-                        .map(|p| OscType::String(p.name.clone()))
-                        .unwrap_or(OscType::Int(index));
+                        .and_then(|p| p.names.last())
+                        .map(|n| n.name.clone())
+                        .map_or(OscType::Int(index), OscType::String);
                     args.push(token);
-                    args.push(OscType::Float(value));
+                    // A mapped control reports its bus, `snprintf`ed into scsynth's 10-byte buffer
+                    // (SC_Group.cpp:339-356).
+                    args.push(match map {
+                        Some((bus, audio)) => {
+                            let mut text = alloc::format!("{}{bus}", if audio { 'a' } else { 'c' });
+                            text.truncate(9);
+                            OscType::String(text)
+                        }
+                        None => OscType::Float(value),
+                    });
                     false
                 }
                 Reply::QueryTreeEnd => {
@@ -2235,85 +2228,19 @@ impl OscDispatcher {
     }
 
     fn n_map(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_map expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        if !rest.len().is_multiple_of(2) {
-            return Err(OscError::BadArguments("n_map expects control/bus pairs"));
-        }
-        for pair in rest.chunks_exact(2) {
-            let control = self.control_index(controller, node, &pair[0])?;
-            let bus = map_bus(&pair[1])?;
-            controller
-                .map_control(node, control, bus)
-                .map_err(|_| OscError::QueueFull)?;
-        }
-        Ok(())
+        node_map(controller, args, false, false)
     }
 
     fn n_mapn(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_mapn expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        if rest.is_empty() || !rest.len().is_multiple_of(3) {
-            return Err(OscError::BadArguments(
-                "n_mapn expects control/bus/count triples",
-            ));
-        }
-        for triple in rest.chunks_exact(3) {
-            let control = self.control_index(controller, node, &triple[0])?;
-            let bus = map_bus(&triple[1])?;
-            let count = count_arg(Some(&triple[2]))?;
-            controller
-                .map_control_n(node, control, bus, count)
-                .map_err(|_| OscError::QueueFull)?;
-        }
-        Ok(())
+        node_map(controller, args, true, false)
     }
 
     fn n_mapa(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_mapa expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        if !rest.len().is_multiple_of(2) {
-            return Err(OscError::BadArguments("n_mapa expects control/bus pairs"));
-        }
-        for pair in rest.chunks_exact(2) {
-            let control = self.control_index(controller, node, &pair[0])?;
-            let bus = map_bus(&pair[1])?;
-            controller
-                .map_control_audio(node, control, bus)
-                .map_err(|_| OscError::QueueFull)?;
-        }
-        Ok(())
+        node_map(controller, args, false, true)
     }
 
     fn n_mapan(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
-        let node = int_arg(
-            args.first()
-                .ok_or(OscError::BadArguments("n_mapan expects a node"))?,
-        )?;
-        let rest = &args[1..];
-        if rest.is_empty() || !rest.len().is_multiple_of(3) {
-            return Err(OscError::BadArguments(
-                "n_mapan expects control/bus/count triples",
-            ));
-        }
-        for triple in rest.chunks_exact(3) {
-            let control = self.control_index(controller, node, &triple[0])?;
-            let bus = map_bus(&triple[1])?;
-            let count = count_arg(Some(&triple[2]))?;
-            controller
-                .map_control_audio_n(node, control, bus, count)
-                .map_err(|_| OscError::QueueFull)?;
-        }
-        Ok(())
+        node_map(controller, args, true, true)
     }
 
     fn b_alloc(&mut self, controller: &mut Controller, args: &[OscType]) -> Result<(), OscError> {
@@ -3014,58 +2941,79 @@ impl OscDispatcher {
             OscType::Int(idx) => {
                 usize::try_from(*idx).map_err(|_| OscError::BadArguments("negative control index"))
             }
-            OscType::String(name) => self.resolve_param(controller, node, None, name),
+            OscType::String(name) => self.resolve_param(controller, node, name),
             _ => Err(OscError::BadArguments("control must be an int or string")),
         }
-    }
-
-    /// Apply `(control, value)` argument pairs to `node`. A control is an `int` index or a `string`
-    /// name resolved against the node's SynthDef (`def_name` when known, else the tracked one).
-    fn apply_controls(
-        &mut self,
-        controller: &mut Controller,
-        node: i32,
-        def_name: Option<&str>,
-        args: &[OscType],
-    ) -> Result<(), OscError> {
-        let mut i = 0;
-        while i + 1 < args.len() {
-            let index = match &args[i] {
-                OscType::Int(idx) => usize::try_from(*idx)
-                    .map_err(|_| OscError::BadArguments("negative control index"))?,
-                OscType::String(name) => self.resolve_param(controller, node, def_name, name)?,
-                _ => return Err(OscError::BadArguments("control must be an int or string")),
-            };
-            let value = float_arg(&args[i + 1])?;
-            controller
-                .set_control(node, index, value)
-                .map_err(|_| OscError::QueueFull)?;
-            i += 2;
-        }
-        Ok(())
     }
 
     fn resolve_param(
         &self,
         controller: &Controller,
         node: i32,
-        def_name: Option<&str>,
         name: &str,
     ) -> Result<usize, OscError> {
-        let def_name = match def_name {
-            Some(d) => d,
-            None => self
-                .node_defs
-                .get(&node)
-                .map(String::as_str)
-                .ok_or(OscError::UnknownNode(node))?,
-        };
+        let def_name = self
+            .node_defs
+            .get(&node)
+            .ok_or(OscError::UnknownNode(node))?;
         let def = controller
             .synthdef(def_name)
             .ok_or(OscError::UnknownNode(node))?;
         def.param_index(name)
             .ok_or_else(|| OscError::UnknownParam(name.to_string()))
     }
+}
+
+/// `/n_map`, `/n_mapn`, `/n_mapa` or `/n_mapan` on the node `args` names.
+fn node_map(
+    controller: &mut Controller,
+    args: &[OscType],
+    counted: bool,
+    audio: bool,
+) -> Result<(), OscError> {
+    let data = msg::data(args);
+    let mut msg = MsgIter::new(&data);
+    let node = msg::node(&mut msg)?;
+    msg::map(&mut msg, counted, audio, &mut |c, i, op| {
+        control_op(controller, node, c, i, op)
+    })
+}
+
+/// Apply `op` to channel `i` of `control` on `node`, as scsynth's `Node_*Control` do: control
+/// `index + i` of an index (none when negative, which scsynth's unsigned compare rejects), or that
+/// channel of a name, which a synth without it skips. An `index + i` past the `int` range is
+/// undefined behaviour in scsynth; plyphon wraps.
+fn control_op(
+    controller: &mut Controller,
+    node: i32,
+    control: Control<'_>,
+    i: i32,
+    op: Op,
+) -> Result<(), OscError> {
+    let bus = |bus: i32| u32::try_from(bus).ok();
+    let sent = match control {
+        Control::Index(index) => {
+            let Ok(param) = usize::try_from(index.wrapping_add(i)) else {
+                return Ok(());
+            };
+            match op {
+                Op::Set(value) => controller.set_control(node, param, value),
+                Op::Map(b) => controller.map_control(node, param, bus(b)),
+                Op::MapAudio(b) => controller.map_control_audio(node, param, bus(b)),
+            }
+        }
+        Control::Name(name) => {
+            let (Some(name), Ok(channel)) = (name, usize::try_from(i)) else {
+                return Ok(());
+            };
+            match op {
+                Op::Set(value) => controller.set_named_control(node, name, channel, value),
+                Op::Map(b) => controller.map_named_control(node, name, channel, bus(b)),
+                Op::MapAudio(b) => controller.map_named_control_audio(node, name, channel, bus(b)),
+            }
+        }
+    };
+    sent.map_err(|_| OscError::QueueFull)
 }
 
 /// Fills one interleaved input block per control block for [`render_osc_score`] (the input buses for

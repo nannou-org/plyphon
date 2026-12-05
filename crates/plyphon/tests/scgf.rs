@@ -3,7 +3,7 @@
 //! parameter model and plays.
 
 use plyphon::synthdef::read::parse;
-use plyphon::{AddAction, InputRef, Options, ROOT_GROUP_ID, engine};
+use plyphon::{AddAction, InputRef, Options, ROOT_GROUP_ID, RateInfo, UnitRegistry, engine};
 use scgf::{Input, ParamName, Rate, SynthDef, SynthDefFile, Ugen, encode};
 
 const SR: f32 = 48_000.0;
@@ -98,7 +98,7 @@ fn scgf_folds_control_into_param_and_plays() {
     // The Control UGen folded into a `freq` parameter; only SinOsc and Out survive.
     assert_eq!(def.name, "sine");
     assert_eq!(def.params.len(), 1);
-    assert_eq!(def.params[0].name, "freq");
+    assert_eq!(def.params[0].names[0].name, "freq");
     assert_eq!(def.params[0].default, 440.0);
     assert_eq!(def.units.len(), 2);
     assert_eq!(def.units[0].name, "SinOsc");
@@ -130,4 +130,49 @@ fn scgf_folds_control_into_param_and_plays() {
         goertzel(&b, 330.0) > 5.0 * goertzel(&b, 660.0),
         "expected 330 Hz"
     );
+}
+
+/// A name resolves to its first named control in the def, which may lie past the controls, and spans
+/// the controls up to the next name by control, as compiled scsynth's `calcParamSpecs` and name table
+/// (harness/paramspec, SuperCollider ad64eee). `/g_queryTree` shows a control's last name.
+#[test]
+fn a_name_resolves_to_its_first_named_control() {
+    let names = [("a", 0), ("b", 1), ("b", 0), ("c", 5), ("c", 2), ("d", 2)];
+    let param_names = names.map(|(name, index)| ParamName {
+        name: name.to_string(),
+        index,
+    });
+    let control = Ugen {
+        name: "Control".to_string(),
+        rate: Rate::Control,
+        special_index: 0,
+        inputs: vec![],
+        outputs: vec![Rate::Control; 3],
+    };
+    let file = SynthDefFile {
+        version: 2,
+        defs: vec![SynthDef {
+            name: "names".to_string(),
+            param_values: vec![0.0; 3],
+            param_names: param_names.to_vec(),
+            ugens: vec![control],
+            ..Default::default()
+        }],
+    };
+    let def = &parse(&encode(&file).unwrap()).unwrap()[0].0;
+    let rate = RateInfo::new(SR as f64, 64);
+    let registry = UnitRegistry::with_builtins();
+    let graph = &def
+        .compile(&registry, &rate, &rate, 64, 32, None, 1)
+        .unwrap();
+    let set: Vec<_> = ["a", "b", "c", "d"]
+        .into_iter()
+        .flat_map(|n| (0..3).filter_map(move |ch| Some((n, ch, graph.named_param(n, ch)?))))
+        .collect();
+    assert_eq!(set, [("b", 0, 1), ("d", 0, 2)]);
+    let shown = def
+        .params
+        .iter()
+        .map(|p| p.names.last().unwrap().name.as_str());
+    assert_eq!(shown.collect::<Vec<_>>(), ["b", "b", "d"]);
 }

@@ -46,7 +46,7 @@ pub use plyphon_unit::{
 pub use controller::{Controller, ControllerBatchCommand, GroupNewError, QueueFull, SynthNewError};
 pub use engine::engine;
 pub use render::{Render, RenderUntil};
-pub use synthdef::{InputRef, Param, SynthDef, UnitSpec};
+pub use synthdef::{InputRef, Param, ParamName, SynthDef, UnitSpec};
 
 /// Anything that can fill an interleaved, `channels`-wide block of `f32` output samples.
 ///

@@ -78,6 +78,24 @@ fn trig_control_default_fires_on_first_block() {
     assert_eq!(one(&mut world), 0.0, "then resets to 0");
 }
 
+/// The constructors read each control's constructor output: `TrigControl_Ctor`'s 0, and
+/// `LagControl_Ctor`'s one step, which zaps 2e15 to 0. So `Ramp.ar(c)` starts at 0 though `c` is 1
+/// or 2e15 in its first block (by hand from scsynth's IOUGens.cpp and FilterUGens.cpp).
+#[test]
+fn constructors_read_a_control_constructor_output() {
+    for param in [Param::trig("t", 1.0), Param::lag("l", 2e15, 1.0)] {
+        let (mut controller, _nrt, mut world) = engine(opts());
+        let mut ramp = def("ramp", param);
+        let inputs = vec![InputRef::Param(0), InputRef::Constant(1.0)];
+        ramp.units[0] = UnitSpec::new("Ramp", Rate::Audio, inputs, 1);
+        controller.add_synthdef(ramp);
+        controller
+            .synth_new("ramp", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        assert_eq!(one(&mut world), 0.0);
+    }
+}
+
 #[test]
 fn lag_control_dezippers_a_step() {
     let (mut controller, _nrt, mut world) = engine(opts());
@@ -201,15 +219,24 @@ fn lag_control_constructor_zaps_a_huge_start() {
 
 /// `/n_mapa` on a control-rate param reads the first sample of the audio bus each block: here the
 /// input, frame `k` of which is `k / 8`, mapped before block 2. Compiled scsynth's values: `Control`
-/// passes it on, `LagControl` (0.01 s) lags it.
+/// passes it on, `LagControl` (0.01 s) lags it, and a scalar- or demand-rate `Control`, which
+/// scsynth leaves out of the calc list (SC_GraphDef.cpp:339-353), keeps what its constructor read.
 #[test]
 fn n_mapa_reads_an_audio_bus_first_sample() {
     let plain = [0.5f32, 0.5, 16.0, 24.0, 32.0, 40.0].map(f32::to_bits);
     let lagged = [
         0x3f000000, 0x3f000000, 0x411d44f9, 0x4192de54, 0x41d48dd0, 0x420a9ccc,
     ];
+    let ctor_only = |rate| Param {
+        rate,
+        ..Param::control("c", 0.5)
+    };
     let params = [Param::control("c", 0.5), Param::lag("c", 0.5, 0.01)];
-    for (param, expected) in params.into_iter().zip([plain, lagged]) {
+    let params = params
+        .into_iter()
+        .chain([Rate::Scalar, Rate::Demand].map(ctor_only));
+    let held = [0x3f000000; 6];
+    for (param, expected) in params.zip([plain, lagged, held, held]) {
         let (mut controller, _nrt, mut world) = engine(Options {
             input_channels: 1,
             ..opts()
@@ -230,4 +257,29 @@ fn n_mapa_reads_an_audio_bus_first_sample() {
         }
         assert_eq!(firsts, expected);
     }
+}
+
+/// scsynth constructs and calcs a control UGen where the SynthDef lists it (`Graph_FirstCalc`,
+/// `Graph_Calc`, SC_Graph.cpp:668-675, 706-756), so a control mapped to control bus 3 and listed
+/// after a `ReplaceOut.kr(3, 7)` reads 7 in the first block (by hand from the C++).
+#[test]
+fn a_control_runs_at_its_place_in_the_synthdef() {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    let mut def = def(
+        "late",
+        Param {
+            position: 1,
+            ..Param::control("c", 0.0)
+        },
+    );
+    let write = vec![InputRef::Constant(3.0), InputRef::Constant(7.0)];
+    def.units
+        .insert(0, UnitSpec::new("ReplaceOut", Rate::Control, write, 0));
+    def.units[2].inputs[1] = InputRef::Unit { unit: 1, output: 0 };
+    controller.add_synthdef(def);
+    let node = controller
+        .synth_new("late", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    controller.map_control(node, 0, Some(3)).unwrap();
+    assert_eq!(one(&mut world), 7.0);
 }

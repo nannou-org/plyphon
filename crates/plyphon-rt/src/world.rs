@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use bytemuck::cast_slice_mut;
 use rtrb::{Consumer, Producer, PushError};
 
-use crate::command::{Command, CommandTime, Event, Reply, TimedCommand, Trash};
+use crate::command::{Command, CommandTime, ControlRef, Event, Reply, TimedCommand, Trash};
 use crate::graph::{AuxSlots, Block, Graph, Pool};
 use crate::options::Options;
 use crate::sched::{Clock, Scheduler};
@@ -590,11 +590,18 @@ impl World {
                     self.emit_started(id);
                 }
             }
-            Command::SetControl { node, param, value } => {
+            Command::SetControl {
+                node,
+                control,
+                value,
+            } => {
                 let World { tree, pool, .. } = self;
-                if let Some(graph) = tree.synth_mut(node) {
-                    graph.set_control(pool, param, value);
-                }
+                tree.each_synth_mut(node, &mut |graph| {
+                    if let Some(param) = graph.control_param(&control) {
+                        graph.set_control(pool, param, value);
+                    }
+                });
+                self.trash_control(control);
             }
             Command::SetControlBus { bus, value } => {
                 // Commands apply before the block they precede, whose counter is one on; scsynth
@@ -605,23 +612,29 @@ impl World {
                     .control_mut()
                     .set(bus as usize, next_block, value);
             }
-            Command::MapControl { node, param, bus } => {
+            Command::MapControl { node, control, bus } => {
                 let World {
                     tree, pool, buses, ..
                 } = self;
-                if let Some(graph) = tree.synth_mut(node) {
-                    let num_buses = buses.control().num_channels();
-                    graph.map_control(pool, param, bus, false, num_buses);
-                }
+                let num_buses = buses.control().num_channels();
+                tree.each_synth_mut(node, &mut |graph| {
+                    if let Some(param) = graph.control_param(&control) {
+                        graph.map_control(pool, param, bus, false, num_buses);
+                    }
+                });
+                self.trash_control(control);
             }
-            Command::MapControlAudio { node, param, bus } => {
+            Command::MapControlAudio { node, control, bus } => {
                 let World {
                     tree, pool, buses, ..
                 } = self;
-                if let Some(graph) = tree.synth_mut(node) {
-                    let num_buses = buses.audio().num_channels();
-                    graph.map_control(pool, param, bus, true, num_buses);
-                }
+                let num_buses = buses.audio().num_channels();
+                tree.each_synth_mut(node, &mut |graph| {
+                    if let Some(param) = graph.control_param(&control) {
+                        graph.map_control(pool, param, bus, true, num_buses);
+                    }
+                });
+                self.trash_control(control);
             }
             Command::SetBuffer { index, buffer } => {
                 let old = self.buffers.set(index, buffer);
@@ -947,8 +960,13 @@ impl World {
             flag: i32::from(flag),
         });
         {
-            let World { tree, pool, .. } = self;
-            tree.query_tree(group, flag, pool, &mut scratch);
+            let World {
+                tree,
+                pool,
+                block_size,
+                ..
+            } = self;
+            tree.query_tree(group, flag, pool, *block_size, &mut scratch);
         }
         // Always terminate the stream, even if the walk filled the scratch to capacity (overwrite the
         // last record rather than reallocate on the audio thread).
@@ -1132,6 +1150,13 @@ impl World {
         }
     }
 
+    /// Hand a control's name, if it has one, back to be dropped off the audio thread.
+    fn trash_control(&mut self, control: ControlRef) {
+        if let ControlRef::Name(name, _) = control {
+            self.trash(Trash::ControlName(name));
+        }
+    }
+
     /// OscUGens.cpp's CopyBuf uses frame offsets and only copies between matching channel counts.
     fn generate_buffer_copy(
         &mut self,
@@ -1213,7 +1238,7 @@ impl World {
 
     /// Route any heap a discarded scheduled command owns to the trash ring before the command is
     /// dropped, so clearing the scheduler (`/clearSched`) never frees a `Box` on the audio thread.
-    /// Buffer commands and synth creation can carry heap allocations. Other commands are flat or
+    /// Buffer commands, synth creation and named controls can carry heap allocations. Other commands are flat or
     /// hold a non-final `Arc` (the Controller retains its own).
     fn trash_command(&mut self, command: Command) {
         match command {
@@ -1225,6 +1250,9 @@ impl World {
             #[cfg(feature = "fft")]
             Command::PreparePartConv { workspace, .. } => self.trash(Trash::Buffer(workspace)),
             Command::GenerateBuffer { args, .. } => self.trash(Trash::BufferGenArgs(args)),
+            Command::SetControl { control, .. }
+            | Command::MapControl { control, .. }
+            | Command::MapControlAudio { control, .. } => self.trash_control(control),
             Command::AddSynth { aux, .. } => self.retire_aux(aux),
             Command::DefineGraphDef {
                 node_ops: Some(buf),

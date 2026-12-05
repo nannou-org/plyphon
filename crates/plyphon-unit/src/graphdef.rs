@@ -37,6 +37,11 @@ pub struct ControlParam {
     pub value_slot: u32,
     /// Control-wire index of the output (what consumers of the param read).
     pub wire: u32,
+    /// Whether this is a `TrigControl`, whose constructor outputs 0.
+    pub trig: bool,
+    /// Whether its control UGen runs at scalar or demand rate, which scsynth leaves out of the calc
+    /// list, so only its constructor computes it.
+    pub ctor_only: bool,
 }
 
 /// An audio-rate parameter (`AudioControl`). Its stored value lives in a control wire (`value_slot`,
@@ -46,6 +51,8 @@ pub struct ControlParam {
 pub struct AudioParam {
     /// The parameter index (indexes the `pmaps`/`amaps` bus maps).
     pub param: u32,
+    /// The parameter index of output 0 of its `AudioControl`, whose map it watches.
+    pub head: u32,
     /// Control-wire index holding the parameter's value.
     pub value_slot: u32,
     /// Audio-wire index the value is lifted to each block (what consumers of the param read).
@@ -65,6 +72,37 @@ pub struct LagParam {
     pub wire: u32,
     /// One-pole coefficient (`exp(ln(0.001) / (lagTime * controlRate))`), precomputed at compile.
     pub b1: f32,
+    /// Whether its `LagControl` runs at scalar or demand rate, so only its constructor computes it.
+    pub ctor_only: bool,
+}
+
+/// A named control (scsynth's `ParamSpec`): its name, its first param, and its channel count, the gap
+/// to the next named control's first param or to the def's last param.
+#[derive(Clone, Debug)]
+pub struct ParamSpec {
+    /// The control's name.
+    pub name: Box<str>,
+    /// Its first param.
+    pub index: u32,
+    /// Its param count.
+    pub num_channels: u32,
+}
+
+/// The control UGens at one place in a SynthDef's unit order (scsynth's `mUnits`): their params, as
+/// `[start, end)` ranges of the param lists, construct before constructor step `ctor_step` and calc
+/// before calc unit `calc_step`.
+#[derive(Copy, Clone, Debug)]
+pub struct ParamSlot {
+    /// The constructor step (SynthDef unit) the params construct before.
+    pub ctor_step: u32,
+    /// The calc unit the params calc before.
+    pub calc_step: u32,
+    /// The range of [`GraphDef::control_params`].
+    pub control: [u32; 2],
+    /// The range of [`GraphDef::lag_params`] (and of the `lag_state` span).
+    pub lag: [u32; 2],
+    /// The range of [`GraphDef::audio_params`] (and of the `audio_state` span).
+    pub audio: [u32; 2],
 }
 
 /// One unit's compiled record: its calc/seed vtable, resolved wiring, and state slot in the arena -
@@ -118,7 +156,8 @@ pub struct AudioParamState {
     pub prev_val: f32,
     /// `1` once the mapped audio bus was read in the block it was written.
     pub used: u32,
-    /// The `(control, audio)` bus maps last seen; a change clears `used`.
+    /// The `(control, audio)` bus maps of its `AudioControl`'s output 0 last seen; a change clears
+    /// `used`.
     pub prev_bus: [u32; 2],
     /// Blocks since the mapped audio bus was written (`2` for two or more), read on the first tick.
     pub age: u32,
@@ -273,6 +312,10 @@ pub struct GraphDef {
     /// Lagged parameters (`LagControl`): each one's `(value_slot, lagged_wire, b1)`. Indexed by
     /// position into the `lag_state` span (one `f32` of one-pole state per lag param).
     lag_params: Box<[LagParam]>,
+    /// The control UGens' places in the SynthDef's unit order.
+    param_slots: Box<[ParamSlot]>,
+    /// The named controls, by first param.
+    param_specs: Box<[ParamSpec]>,
     /// Number of graph-local buffers (`LocalBuf`) the def declares.
     num_local_bufs: usize,
     /// Number of units that allocate from the engine's pool at synth start (the length of each
@@ -309,6 +352,8 @@ impl GraphDef {
         audio_params: Box<[AudioParam]>,
         trig_params: Box<[u32]>,
         lag_params: Box<[LagParam]>,
+        param_slots: Box<[ParamSlot]>,
+        param_specs: Box<[ParamSpec]>,
         num_local_bufs: usize,
         num_pool_slots: usize,
         num_params: usize,
@@ -329,6 +374,8 @@ impl GraphDef {
             audio_params,
             trig_params,
             lag_params,
+            param_slots,
+            param_specs,
             num_local_bufs,
             num_pool_slots,
             num_params,
@@ -395,9 +442,21 @@ impl GraphDef {
     }
 
     /// The lagged parameters (`LagControl`), each as `(value_slot, lagged_wire, b1)`. Indexed by
-    /// position into the `lag_state` span.
+    /// position into the `lag_state` span, sorted by their place in the SynthDef.
     pub fn lag_params(&self) -> &[LagParam] {
         &self.lag_params
+    }
+
+    /// The control UGens' places in the SynthDef's unit order, in that order.
+    pub fn param_slots(&self) -> &[ParamSlot] {
+        &self.param_slots
+    }
+
+    /// The param of channel `channel` of the control named `name`, as scsynth's `Graph_SetControl`
+    /// by name resolves it (SC_Graph.cpp:829-837): `None` without such a control or channel.
+    pub fn named_param(&self, name: &str, channel: usize) -> Option<usize> {
+        let spec = self.param_specs.iter().find(|spec| &*spec.name == name)?;
+        (channel < spec.num_channels as usize).then(|| spec.index as usize + channel)
     }
 
     /// Number of graph-local buffers (`LocalBuf`) the def declares.

@@ -19,6 +19,17 @@ use plyphon_dsp::{bgen::BufferGenerator, buffer::Buffer};
 use plyphon_unit::graphdef::GraphDef;
 use plyphon_unit::unit::NodeOp;
 
+/// A node control a command names: by index, or by name and channel, which each synth resolves in
+/// its own def, skipping a synth without that control or channel (scsynth's `Graph_SetControl` by
+/// name, SC_Graph.cpp:829-837).
+#[derive(Debug)]
+pub enum ControlRef {
+    /// A control index.
+    Index(usize),
+    /// A named control's channel. The name is dropped off the audio thread.
+    Name(Box<str>, usize),
+}
+
 /// A command from the `Controller` to the
 /// [`World`](crate::world::World).
 pub enum Command {
@@ -64,12 +75,13 @@ pub enum Command {
         /// Placement within the target group.
         action: AddAction,
     },
-    /// Set control parameter `param` of node `node` to `value`, unmapping it from any bus.
+    /// Set control `control` of node `node` (of each synth below it, for a group) to `value`,
+    /// unmapping it from any bus.
     SetControl {
         /// Target node's client id.
         node: i32,
-        /// Parameter index.
-        param: usize,
+        /// The control.
+        control: ControlRef,
         /// New value.
         value: f32,
     },
@@ -80,27 +92,29 @@ pub enum Command {
         /// New value.
         value: f32,
     },
-    /// Map control parameter `param` of node `node` to a control bus, or unmap it (`bus = None`).
+    /// Map control `control` of node `node` (of each synth below it, for a group) to a control
+    /// bus, or unmap it (`bus = None`).
     ///
     /// While mapped, the parameter reads the bus's value at the start of every control block
     /// (scsynth's `/n_map`).
     MapControl {
         /// Target node's client id.
         node: i32,
-        /// Parameter index.
-        param: usize,
+        /// The control.
+        control: ControlRef,
         /// Control bus channel to read from, or `None` to unmap.
         bus: Option<u32>,
     },
-    /// Map control parameter `param` of node `node` to an audio bus, or unmap it (`bus = None`).
+    /// Map control `control` of node `node` (of each synth below it, for a group) to an audio bus,
+    /// or unmap it (`bus = None`).
     ///
     /// While mapped, an `AudioControl` parameter reads the bus's block and any other parameter its
     /// first sample, each control block (scsynth's `/n_mapa`).
     MapControlAudio {
         /// Target node's client id.
         node: i32,
-        /// Parameter index.
-        param: usize,
+        /// The control.
+        control: ControlRef,
         /// Audio bus channel to read from, or `None` to unmap.
         bus: Option<u32>,
     },
@@ -412,6 +426,8 @@ pub enum Trash {
     AuxSlots(AuxSlots),
     /// The World's node-op buffer, replaced by a larger one.
     NodeOps(Vec<NodeOp>),
+    /// A control name a command carried.
+    ControlName(Box<str>),
 }
 
 /// A node's tree position, carried by every node-lifecycle notification so a client can mirror the
@@ -615,7 +631,7 @@ pub enum Reply {
         /// Its value.
         value: f32,
         /// The bus it reads instead, if mapped, and whether that is an audio bus.
-        map: Option<(u32, bool)>,
+        map: Option<(i32, bool)>,
     },
     /// Closes the text opened by the matching [`DumpHeader`](Self::DumpHeader).
     DumpFooter {
@@ -641,6 +657,8 @@ pub enum Reply {
         index: i32,
         /// Its current value.
         value: f32,
+        /// The bus it reads instead, if mapped, and whether that is an audio bus.
+        map: Option<(i32, bool)>,
     },
     /// Terminates a tree body stream.
     QueryTreeEnd,

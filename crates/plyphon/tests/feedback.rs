@@ -331,29 +331,30 @@ fn in_before_writer_reads_silence() {
 }
 
 #[test]
-fn in_feedback_before_writer_reads_last_block() {
-    // Same ordering, but `InFeedback` deliberately reads the stale bus: silence on the first
-    // block (nothing written yet), then the previous block's 0.8 forever.
-    let (mut controller, _nrt, mut world) = private_bus_engine();
-    controller.add_synthdef(reader_def("read", "InFeedback", 1.0));
-    controller.add_synthdef(writer_def("write", 0.8, 1.0));
-    controller
-        .synth_new("read", ROOT_GROUP_ID, AddAction::Head)
-        .unwrap();
-    controller
-        .synth_new("write", ROOT_GROUP_ID, AddAction::Tail)
-        .unwrap();
-    let first = one(&mut world);
-    assert!(
-        first.abs() < 1e-6,
-        "nothing was written before the first block, got {first}"
-    );
-    for block in 1..4 {
-        let got = one(&mut world);
-        assert!(
-            (got - 0.8).abs() < 1e-6,
-            "InFeedback should read last block's 0.8, got {got} (block {block})"
-        );
+fn in_feedback_reads_last_block_unless_it_read_it_then() {
+    // As compiled scsynth's `InFeedback`, reblocked or not: a writer after the reader is read a block
+    // late, one before it at once, which marks the bus used so the next late read is silence. A bus
+    // last written two blocks ago reads as silence.
+    for reblock in [None, Some(16)] {
+        let (mut controller, _nrt, mut world) = private_bus_engine();
+        controller.add_synthdef_rate(reader_def("read", "InFeedback", 1.0), reblock, 1);
+        controller.add_synthdef(writer_def("write", 0.8, 1.0));
+        let [r, w] = ["read", "write"].map(|def| {
+            controller
+                .synth_new(def, ROOT_GROUP_ID, AddAction::Tail)
+                .unwrap()
+        });
+        let mut firsts = vec![];
+        for b in 0..6 {
+            match b {
+                2 => controller.move_node(w, r, AddAction::Before).unwrap(),
+                3 => controller.move_node(w, r, AddAction::After).unwrap(),
+                4 => controller.free(w).unwrap(),
+                _ => {}
+            }
+            firsts.push(one(&mut world));
+        }
+        assert_eq!(firsts, [0.0, 0.8, 0.8, 0.0, 0.8, 0.0]);
     }
 }
 
