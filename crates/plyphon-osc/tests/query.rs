@@ -496,7 +496,10 @@ fn b_get_and_getn_read_samples() {
 #[test]
 fn g_query_tree_streams_the_subtree() {
     let (mut d, mut controller, mut nrt, mut world) = engine_1ch();
-    controller.add_synthdef(sine_def());
+    // Its control is unnamed, so the reply carries its index (SC_Group.cpp:332-338).
+    let mut def = sine_def();
+    def.params[0].names.clear();
+    controller.add_synthdef(def);
     d.apply_bytes(
         &mut controller,
         &osc(
@@ -568,10 +571,17 @@ fn g_query_tree_streams_the_subtree() {
             OscType::Int(-1),
             OscType::String("sine".to_string()),
             OscType::Int(1), // 1 control
-            OscType::String("freq".to_string()),
+            OscType::Int(0),
             OscType::Float(440.0),
         ]
     );
+
+    // A control mapped through its group reports its bus instead of its value.
+    controller.map_control_audio(2000, 0, Some(100)).unwrap();
+    let msg = osc("/g_queryTree", vec![OscType::Int(2000), OscType::Int(1)]);
+    let replies = query(&mut d, &mut controller, &mut nrt, &mut world, &msg);
+    let tree = find(&replies, "/g_queryTree.reply").expect("/g_queryTree.reply mapped");
+    assert_eq!(tree.args.last(), Some(&OscType::String("a100".to_string())));
 }
 
 #[test]

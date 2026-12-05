@@ -850,16 +850,24 @@ impl Graph {
         self.def_id
     }
 
-    /// The bus control `param` is mapped to, if any, and whether it is an audio bus (`/n_mapa`).
-    pub(crate) fn control_map(&self, pool: &Pool, param: usize) -> Option<(u32, bool)> {
+    /// The bus control `param` is mapped to, if any, and whether it is an audio bus (`/n_mapa`), as
+    /// scsynth reports it: an audio bus is its sample offset over `buf_len` divided in float
+    /// (SC_Group.cpp:345-347).
+    pub(crate) fn control_map(
+        &self,
+        pool: &Pool,
+        param: usize,
+        buf_len: usize,
+    ) -> Option<(i32, bool)> {
         let block = pool.slice(&self.block);
         let layout = self.def.layout();
         let bus = |span: Span| {
             let maps = cast_slice::<u8, u32>(&block[span.range()]);
             maps.get(param).copied().filter(|&bus| bus != u32::MAX)
         };
-        let audio = bus(layout.amaps).map(|bus| (bus, true));
-        audio.or_else(|| bus(layout.pmaps).map(|bus| (bus, false)))
+        let offset = |bus: u32| (bus as usize * buf_len) as i32;
+        let audio = bus(layout.amaps).map(|b| ((offset(b) as f32 / buf_len as f32) as i32, true));
+        audio.or_else(|| bus(layout.pmaps).map(|bus| (bus as i32, false)))
     }
 
     /// Number of control parameters this synth exposes (scsynth's "controls").

@@ -747,9 +747,13 @@ impl OscDispatcher {
                 let Some((def, index, left)) = &mut self.dump_controls else {
                     return true;
                 };
-                let label = controller.synthdef(def).and_then(|d| d.params.get(*index));
+                let label = controller
+                    .synthdef(def)
+                    .and_then(|d| d.params.get(*index))
+                    .and_then(|p| p.names.last())
+                    .map(|n| n.name.as_str());
                 match label {
-                    Some(param) => text.push_str(&alloc::format!(" {}: ", param.name)),
+                    Some(name) => text.push_str(&alloc::format!(" {name}: ")),
                     None => text.push(' '),
                 }
                 match map {
@@ -2138,15 +2142,25 @@ impl OscDispatcher {
                     *last_def = Some(name);
                     false
                 }
-                Reply::QueryTreeControl { index, value } => {
+                Reply::QueryTreeControl { index, value, map } => {
                     let token = last_def
                         .as_deref()
                         .and_then(|d| controller.synthdef(d))
                         .and_then(|def| def.params.get(index as usize))
-                        .map(|p| OscType::String(p.name.clone()))
-                        .unwrap_or(OscType::Int(index));
+                        .and_then(|p| p.names.last())
+                        .map(|n| n.name.clone())
+                        .map_or(OscType::Int(index), OscType::String);
                     args.push(token);
-                    args.push(OscType::Float(value));
+                    // A mapped control reports its bus, `snprintf`ed into scsynth's 10-byte buffer
+                    // (SC_Group.cpp:339-356).
+                    args.push(match map {
+                        Some((bus, audio)) => {
+                            let mut text = alloc::format!("{}{bus}", if audio { 'a' } else { 'c' });
+                            text.truncate(9);
+                            OscType::String(text)
+                        }
+                        None => OscType::Float(value),
+                    });
                     false
                 }
                 Reply::QueryTreeEnd => {

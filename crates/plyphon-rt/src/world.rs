@@ -960,8 +960,13 @@ impl World {
             flag: i32::from(flag),
         });
         {
-            let World { tree, pool, .. } = self;
-            tree.query_tree(group, flag, pool, &mut scratch);
+            let World {
+                tree,
+                pool,
+                block_size,
+                ..
+            } = self;
+            tree.query_tree(group, flag, pool, *block_size, &mut scratch);
         }
         // Always terminate the stream, even if the walk filled the scratch to capacity (overwrite the
         // last record rather than reallocate on the audio thread).

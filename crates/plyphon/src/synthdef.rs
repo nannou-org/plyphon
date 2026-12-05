@@ -40,11 +40,22 @@ fn lag_coef(lag: f32, control_rate: f64) -> f32 {
     }
 }
 
-/// A named control parameter with a default value (settable later via `set_control`).
+/// One of a def's named controls (scsynth's `ParamSpec`), held by the parameter it names.
+#[derive(Clone, Debug)]
+pub struct ParamName {
+    /// The name. An empty name is a name, as in scsynth.
+    pub name: String,
+    /// Whether the name resolves here: scsynth's name table keeps the def's first named control of
+    /// each name (SC_GraphDef.cpp:227-230, HashTable.h:90-111), so a later one of that name does not.
+    pub resolves: bool,
+}
+
+/// A control parameter with a default value (settable later via `set_control`).
 #[derive(Clone, Debug)]
 pub struct Param {
-    /// Parameter name (for client-side name -> index resolution).
-    pub name: String,
+    /// The named controls on this parameter, in the def's order; empty for an unnamed one. The last
+    /// names it in `/g_queryTree` replies.
+    pub names: Vec<ParamName>,
     /// Initial value.
     pub default: f32,
     /// The rate of the parameter's control UGen. `Control` (the default) is an ordinary control;
@@ -67,6 +78,14 @@ pub struct Param {
     pub position: u32,
 }
 
+/// The names of a parameter that `name` names.
+fn named(name: impl Into<String>) -> Vec<ParamName> {
+    vec![ParamName {
+        name: name.into(),
+        resolves: true,
+    }]
+}
+
 impl Param {
     /// Whether only the constructor computes this parameter's output.
     fn ctor_only(&self) -> bool {
@@ -76,7 +95,7 @@ impl Param {
     /// A control-rate parameter (the common case).
     pub fn control(name: impl Into<String>, default: f32) -> Self {
         Param {
-            name: name.into(),
+            names: named(name),
             default,
             rate: Rate::Control,
             is_trig: false,
@@ -90,7 +109,7 @@ impl Param {
     /// whole audio bus block through `/n_mapa`.
     pub fn audio(name: impl Into<String>, default: f32) -> Self {
         Param {
-            name: name.into(),
+            names: named(name),
             default,
             rate: Rate::Audio,
             is_trig: false,
@@ -103,7 +122,7 @@ impl Param {
     /// A trigger parameter (`TrigControl`): a `/n_set` is seen for one control block, then resets to 0.
     pub fn trig(name: impl Into<String>, default: f32) -> Self {
         Param {
-            name: name.into(),
+            names: named(name),
             default,
             rate: Rate::Control,
             is_trig: true,
@@ -116,7 +135,7 @@ impl Param {
     /// A lagged parameter (`LagControl`): its value is de-zippered by a one-pole over `lag` seconds.
     pub fn lag(name: impl Into<String>, default: f32, lag: f32) -> Self {
         Param {
-            name: name.into(),
+            names: named(name),
             default,
             rate: Rate::Control,
             is_trig: false,
@@ -202,7 +221,9 @@ pub struct SynthDef {
 impl SynthDef {
     /// Resolve the index of the parameter named `name`, if any.
     pub fn param_index(&self, name: &str) -> Option<usize> {
-        self.params.iter().position(|p| p.name == name)
+        self.params
+            .iter()
+            .position(|p| p.names.iter().any(|n| n.resolves && n.name == name))
     }
 
     /// Compile this def into an immutable [`GraphDef`] using `registry` for unit construction.
@@ -387,20 +408,24 @@ impl SynthDef {
             })
             .collect();
 
-        // The named controls (scsynth's `ParamSpec`s), each spanning the params up to the next named
-        // one (SC_GraphDef.cpp:234-251).
-        let named: Vec<usize> = (0..num_params)
-            .filter(|&p| !self.params[p].name.is_empty())
+        // The named controls (scsynth's `ParamSpec`s) sorted by param, each spanning the params up to
+        // the next one (SC_GraphDef.cpp:234-251), so all but the last of a param's names span none.
+        // `std::sort` leaves the order of one param's names unspecified; plyphon keeps the def's
+        // order, as libstdc++'s insertion sort does for up to 16 names.
+        let named: Vec<(usize, &ParamName)> = (0..num_params)
+            .flat_map(|p| self.params[p].names.iter().map(move |n| (p, n)))
             .collect();
-        let param_specs: Vec<ParamSpec> = named
-            .iter()
-            .zip(named.iter().skip(1).copied().chain([num_params]))
-            .map(|(&p, end)| ParamSpec {
-                name: self.params[p].name.as_str().into(),
-                index: p as u32,
-                num_channels: (end - p) as u32,
-            })
-            .collect();
+        let mut param_specs: Vec<ParamSpec> = Vec::new();
+        for (k, &(p, n)) in named.iter().enumerate() {
+            let end = named.get(k + 1).map_or(num_params, |&(q, _)| q);
+            if n.resolves && !param_specs.iter().any(|s| *s.name == *n.name) {
+                param_specs.push(ParamSpec {
+                    name: n.name.as_str().into(),
+                    index: p as u32,
+                    num_channels: (end - p) as u32,
+                });
+            }
+        }
 
         // Pass 1: assign a wire to each (unit, output) of the *calc* units by rate. Audio outputs go
         // to audio wires (after the audio param wires); control/scalar outputs go to control wires

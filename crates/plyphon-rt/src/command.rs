@@ -631,7 +631,7 @@ pub enum Reply {
         /// Its value.
         value: f32,
         /// The bus it reads instead, if mapped, and whether that is an audio bus.
-        map: Option<(u32, bool)>,
+        map: Option<(i32, bool)>,
     },
     /// Closes the text opened by the matching [`DumpHeader`](Self::DumpHeader).
     DumpFooter {
@@ -657,6 +657,8 @@ pub enum Reply {
         index: i32,
         /// Its current value.
         value: f32,
+        /// The bus it reads instead, if mapped, and whether that is an audio bus.
+        map: Option<(i32, bool)>,
     },
     /// Terminates a tree body stream.
     QueryTreeEnd,

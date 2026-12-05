@@ -6,14 +6,13 @@
 //! into [`InputRef::Param`]. The remaining UGens are renumbered and emitted as a plyphon
 //! [`SynthDef`], carrying their calculation rate (so audio- and control-rate UGens both load).
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use hashbrown::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::synthdef::{InputRef, Param, SynthDef, UnitSpec};
+use crate::synthdef::{InputRef, Param, ParamName, SynthDef, UnitSpec};
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
 
@@ -119,7 +118,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
         .iter()
         .enumerate()
         .map(|(i, &default)| Param {
-            name: String::new(),
+            names: Vec::new(),
             default,
             rate: param_rate
                 .get(&(i as u32))
@@ -131,14 +130,16 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
             position: param_channel.get(&(i as u32)).map_or(0, |c| c.1),
         })
         .collect();
+    // Each named control in the def's order; only a name's first resolves, even when it lies past
+    // the params (SC_GraphDef.cpp:227-230, HashTable.h:90-111).
+    let mut seen = HashSet::new();
     for named in &def.param_names {
+        let resolves = seen.insert(named.name.as_str());
         if let Some(param) = params.get_mut(named.index as usize) {
-            param.name = named.name.clone();
-        }
-    }
-    for (i, param) in params.iter_mut().enumerate() {
-        if param.name.is_empty() {
-            param.name = format!("param{i}");
+            param.names.push(ParamName {
+                name: named.name.clone(),
+                resolves,
+            });
         }
     }
 

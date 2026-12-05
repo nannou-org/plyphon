@@ -479,12 +479,19 @@ impl NodeTree {
     /// when `flag`, one [`Reply::QueryTreeControl`] per control). No-op if `group` is unknown or not a
     /// group. Capped at `out`'s capacity so an adversarial tree can never reallocate on the audio
     /// thread (a capped dump is still well-formed - header + partial body + end).
-    pub(crate) fn query_tree(&self, group: i32, flag: bool, pool: &Pool, out: &mut Vec<Reply>) {
+    pub(crate) fn query_tree(
+        &self,
+        group: i32,
+        flag: bool,
+        pool: &Pool,
+        buf_len: usize,
+        out: &mut Vec<Reply>,
+    ) {
         let Some(&idx) = self.id_map.get(&group) else {
             return;
         };
         if self.is_group(idx) {
-            self.emit_subtree(idx, flag, pool, out);
+            self.emit_subtree(idx, flag, pool, buf_len, out);
         }
     }
 
@@ -585,7 +592,7 @@ impl NodeTree {
             let graph = graph.expect("only a synth has controls");
             let control = Reply::DumpControl {
                 value: graph.control_value(block.pool, index).unwrap_or(0.0),
-                map: graph.control_map(block.pool, index),
+                map: graph.control_map(block.pool, index, block.audio.block_size),
             };
             push_dump(block.tree_dump, control, 2);
         }
@@ -1038,12 +1045,19 @@ impl NodeTree {
 
     /// Pre-order emit of the subtree at slot `idx` into `out` (see [`query_tree`](Self::query_tree)).
     /// Stops pushing once `out` is at capacity, so it never reallocates on the audio thread.
-    fn emit_subtree(&self, idx: u32, flag: bool, pool: &Pool, out: &mut Vec<Reply>) {
+    fn emit_subtree(
+        &self,
+        idx: u32,
+        flag: bool,
+        pool: &Pool,
+        buf_len: usize,
+        out: &mut Vec<Reply>,
+    ) {
         if out.len() >= out.capacity() {
             return;
         }
         let row = out.len();
-        self.emit_tree_node(idx, flag, pool, out);
+        self.emit_tree_node(idx, flag, pool, buf_len, out);
         if self.is_group(idx) {
             if let Reply::QueryTreeNode { num_children, .. } = &mut out[row] {
                 *num_children = self.count_children(idx);
@@ -1051,12 +1065,19 @@ impl NodeTree {
             let mut cur = self.group_links(idx).0;
             while let Some(child) = cur {
                 cur = self.node_next(child);
-                self.emit_subtree(child, flag, pool, out);
+                self.emit_subtree(child, flag, pool, buf_len, out);
             }
         }
     }
 
-    fn emit_tree_node(&self, idx: u32, flag: bool, pool: &Pool, out: &mut Vec<Reply>) {
+    fn emit_tree_node(
+        &self,
+        idx: u32,
+        flag: bool,
+        pool: &Pool,
+        buf_len: usize,
+        out: &mut Vec<Reply>,
+    ) {
         if out.len() >= out.capacity() {
             return;
         }
@@ -1080,6 +1101,7 @@ impl NodeTree {
                 out.push(Reply::QueryTreeControl {
                     index: p as i32,
                     value: graph.control_value(pool, p).unwrap_or(0.0),
+                    map: graph.control_map(pool, p, buf_len),
                 });
             }
         }
