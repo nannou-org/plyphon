@@ -384,6 +384,43 @@ fn in_keeps_its_last_bus_for_a_bus_number_off_the_bus() {
 }
 
 #[test]
+fn control_rate_in_feedback_reads_each_ticks_first_sample() {
+    // As compiled scsynth: a reblocked `InFeedback.kr` reads each tick's first `Phasor` sample.
+    let (mut c, _nrt, mut world) = private_bus_engine();
+    let mut write = writer_def("write", 0.0, 1.0);
+    let phasor = [0.0, 1.0, 0.0, 1e9, 0.0].map(InputRef::Constant).to_vec();
+    write.units[0] = UnitSpec::new("Phasor", Rate::Audio, phasor, 1);
+    let mut read = reader_def("read", "InFeedback", 1.0);
+    read.units[0].rate = Rate::Control;
+    let held = UnitSpec::new("DC", Rate::Audio, vec![read.units[1].inputs[1]], 1);
+    read.units.insert(1, held);
+    read.units[2].inputs[1] = InputRef::Unit { unit: 1, output: 0 };
+    c.add_synthdef(write);
+    c.add_synthdef_rate(read, Some(16), 1);
+    for def in ["write", "read"] {
+        c.synth_new(def, ROOT_GROUP_ID, AddAction::Tail).unwrap();
+    }
+    let mut buf = [0.0f32; 2 * BLOCK];
+    world.fill(&mut buf, 1);
+    assert_eq!([0, 48, 64, 112].map(|j| buf[j]), [0.0, 48.0, 64.0, 112.0]);
+}
+
+#[test]
+fn reblocked_in_judges_its_bus_on_the_first_tick() {
+    // As compiled scsynth: a reblocked `In.ar` does not read a later `ReplaceOut` in its own graph.
+    let (mut c, _nrt, mut world) = private_bus_engine();
+    let (mut read, mut write) = (reader_def("read", "In", 1.0), writer_def("w", 0.5, 1.0));
+    write.units[1].name = "ReplaceOut".to_string();
+    write.units[1].inputs[1] = InputRef::Unit { unit: 2, output: 0 };
+    read.units.extend(write.units);
+    c.add_synthdef_reblocked(read, 16);
+    c.synth_new("read", ROOT_GROUP_ID, AddAction::Tail).unwrap();
+    let mut buf = [0.0f32; 128];
+    world.fill(&mut buf, 1);
+    assert!(buf.iter().all(|&s| s == 0.0), "{buf:?}");
+}
+
+#[test]
 fn in_after_writer_reads_live() {
     // The writer runs first, so the bus is touched when the reader runs: `In.ar` reads it live.
     let (mut controller, _nrt, mut world) = private_bus_engine();

@@ -21,18 +21,24 @@ use plyphon_dsp::{math, ops};
 ///
 /// `In.ar` reads a channel only if it was written *this* block (scsynth's `In_next_a` touched
 /// check), outputting zero otherwise - so a reader ordered before its writer, or whose writer was
-/// freed, hears silence rather than the last-written block frozen. `InFeedback` is the same unit
-/// with a `[used, age]` pair per channel in its aux memory: as scsynth's `InFeedback_next_a`, it
-/// also reads a channel written last block, for one-block-delay feedback, unless it read the
+/// freed, hears silence rather than the last-written block frozen. A reblocked graph judges each
+/// channel on its first tick (scsynth's `In_next_a_reblock` touched cache), kept as the `age` of
+/// a `[used, age]` pair per channel in the unit's aux memory. `InFeedback` is the same unit with
+/// `feedback` set: as scsynth's `InFeedback_next_a`, it also reads a channel written last block, for one-block-delay feedback, unless it read the
 /// channel in the block it was written, which then reads as silence once. A new bus number clears
-/// every channel's used mark. `In.kr` reads the control bus unconditionally, as scsynth's
-/// `In_next_k` does.
+/// every channel's used mark. `InFeedback` reads the audio bus at control rate too, the first sample
+/// of each tick, as `InFeedback_Ctor` (IOUGens.cpp:1066-1095) always picks the audio calc. `In.kr`
+/// reads the control bus unconditionally, as scsynth's `In_next_k` does.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct In {
     num_channels: u32,
-    /// `0`/`1`: whether this reads the audio (`In.ar`) or control (`In.kr`) bus bank.
+    /// `0`/`1`: whether this reads the audio (`In.ar`, `InFeedback`) or control (`In.kr`) bus bank.
     audio: u32,
+    /// `0`/`1`: whether this also reads a channel written last block (`InFeedback`).
+    feedback: u32,
+    /// `0`/`1`: whether this runs below audio rate, one sample per tick.
+    kr: u32,
     /// The bus window, its bus number `NaN` before the first calc (`-1` for `InFeedback`).
     window: BusWindow,
 }
@@ -59,13 +65,18 @@ impl Unit for In {
             }
             let num_buses = unit::num_audio_buses(ctx.buses);
             self.window.update(fbus_channel, num_channels, num_buses);
-            for o in 0..num_channels {
+            for (o, flag) in flags.iter_mut().enumerate().take(num_channels) {
                 let dst = ctx.outs.audio(o);
-                // This sub-block tick reads its `dst.len() / factor` World-rate samples of the
-                // World-block-wide bus channel and zero-order-holds them up to the wire's full length.
-                // For an ordinary graph (`tick` 0, `factor` 1) this is a straight copy of the channel.
-                let world_samples = dst.len() / factor;
-                let offset = ctx.tick * world_samples;
+                // This sub-block tick reads the World-block-wide bus channel from `tick * len /
+                // factor` (scsynth's `mTickCounter * inNumSamples * resample`, IOUGens.cpp:775) and
+                // zero-order-holds it up to the wire's full length. For an ordinary graph (`tick` 0,
+                // `factor` 1) this is a straight copy of the channel.
+                let span = if self.kr != 0 {
+                    ctx.audio.block_size
+                } else {
+                    dst.len()
+                };
+                let offset = ctx.tick * span / factor;
                 let ch = self.window.first as usize + o;
                 // `AudioBusGuard`: the channel the bus number asks for must be on the bus. A NaN or
                 // out-of-range `fbus + i` converts with undefined behaviour in scsynth; plyphon takes
@@ -74,9 +85,14 @@ impl Unit for In {
                 // never written.
                 let valid = cvtt(fbus_channel + o as f32) < num_buses as i32;
                 let written = |n| unit::audio_in_touched(ctx.buses, ch, n);
-                let live = match flags.get_mut(o) {
-                    None => valid && written(ctx.buf_counter),
-                    Some([used, age]) => {
+                let live = match flag {
+                    [_, age] if self.feedback == 0 => {
+                        if ctx.tick == 0 {
+                            *age = if written(ctx.buf_counter) { 0 } else { 2 };
+                        }
+                        valid && *age == 0
+                    }
+                    [used, age] => {
                         // How many blocks ago the channel was written, judged on the first tick.
                         if ctx.tick == 0 {
                             *age = match ctx.buf_counter {
@@ -95,11 +111,11 @@ impl Unit for In {
                     }
                 };
                 let chan = unit::audio_in(ctx.buses, ch);
-                if live && chan.len() >= offset + world_samples {
+                if live {
                     if factor == 1 {
                         // The common (non-oversampled) case: a straight copy, with no per-sample
                         // division for the compiler to grind through.
-                        dst.copy_from_slice(&chan[offset..offset + world_samples]);
+                        dst.copy_from_slice(&chan[offset..offset + dst.len()]);
                     } else {
                         for (j, slot) in dst.iter_mut().enumerate() {
                             *slot = chan[offset + j / factor];
@@ -128,15 +144,13 @@ pub struct InCtor {
 
 impl UnitDef for InCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        let audio = ctx.rate == Rate::Audio;
-        let flags = if self.feedback && audio {
-            ctx.num_outputs * 8
-        } else {
-            0
-        };
+        let audio = self.feedback || ctx.rate == Rate::Audio;
+        let flags = if audio { ctx.num_outputs * 8 } else { 0 };
         let state = In {
             num_channels: ctx.num_outputs as u32,
             audio: audio as u32,
+            feedback: self.feedback as u32,
+            kr: (ctx.rate != Rate::Audio) as u32,
             window: BusWindow {
                 fbus_channel: if self.feedback { -1.0 } else { f32::NAN },
                 first: 0,
