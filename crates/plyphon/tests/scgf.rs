@@ -91,8 +91,8 @@ fn scgf_folds_control_into_param_and_plays() {
     let bytes = sine_scgf();
     let defs = parse(&bytes).expect("load SCgf");
     assert_eq!(defs.len(), 1);
-    // `parse` yields `(def, reblock, resample)`; this ordinary v2 def has no overrides.
-    assert_eq!((defs[0].1, defs[0].2), (None, 1));
+    // `parse` yields `(def, header)`; this ordinary v2 def has the default header.
+    assert_eq!(defs[0].1, Default::default());
     let def = &defs[0].0;
 
     // The Control UGen folded into a `freq` parameter; only SinOsc and Out survive.
@@ -163,7 +163,7 @@ fn a_name_resolves_to_its_first_named_control() {
     let rate = RateInfo::new(SR as f64, 64);
     let registry = UnitRegistry::with_builtins();
     let graph = &def
-        .compile(&registry, &rate, &rate, 64, 32, None, 1)
+        .compile(&registry, &rate, &rate, 64, 32, &Default::default())
         .unwrap();
     let set: Vec<_> = ["a", "b", "c", "d"]
         .into_iter()

@@ -76,35 +76,28 @@ fn parse_def(reader: &mut Reader<'_>, version: i32) -> Result<SynthDef, Error> {
         variants.push(Variant { name, values });
     }
 
-    // Version 3 appends the reblock/resample fields; older versions default to "no reblock, no
-    // oversample". The index fields are stored unsigned (scsynth reads them with a signed int32 read).
-    let (block_size, block_size_index, resample_factor, resample_index) = if version >= 3 {
-        let block_size = reader.i32()?;
-        let block_size_index = reader.i32()? as u32;
-        let resample_factor = reader.f32()?;
-        let resample_index = reader.i32()? as u32;
-        (
-            block_size,
-            block_size_index,
-            resample_factor,
-            resample_index,
-        )
-    } else {
-        (0, 0, 1.0, 0)
-    };
-
-    Ok(SynthDef {
+    // Version 3 appends the reblock/resample fields, then the local buffer and bus counts
+    // (SC_GraphDef.cpp:382-403); older versions default to none. The unsigned fields are stored
+    // as scsynth stores its signed int32 reads.
+    let mut def = SynthDef {
         name,
         constants,
         param_values,
         param_names,
         ugens,
         variants,
-        block_size,
-        block_size_index,
-        resample_factor,
-        resample_index,
-    })
+        ..SynthDef::default()
+    };
+    if version >= 3 {
+        def.block_size = reader.i32()?;
+        def.block_size_index = reader.i32()? as u32;
+        def.resample_factor = reader.f32()?;
+        def.resample_index = reader.i32()? as u32;
+        def.num_local_bufs = reader.i32()?;
+        def.num_local_audio_bus_channels = reader.i32()?;
+        def.num_local_control_bus_channels = reader.i32()?;
+    }
+    Ok(def)
 }
 
 fn parse_ugen(reader: &mut Reader<'_>, version: i32) -> Result<Ugen, Error> {

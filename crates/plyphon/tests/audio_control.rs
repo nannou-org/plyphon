@@ -3,7 +3,8 @@
 //! with `/n_mapa` it copies the audio bus, as scsynth's `AudioControl` does.
 
 use plyphon::{
-    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec,
+    World, engine,
 };
 
 const BLOCK: usize = 64;
@@ -80,7 +81,13 @@ const RAMPS: [[u32; 12]; 2] = [
 fn audio_control_ramps_to_an_n_mapped_bus() {
     for (reblock, ramp) in [None, Some(16)].into_iter().zip(RAMPS) {
         let (mut controller, _nrt, mut world) = engine(opts());
-        controller.add_synthdef_rate(audio_param_def(), reblock, 1);
+        controller.add_synthdef_header(
+            audio_param_def(),
+            SynthDefHeader {
+                reblock,
+                ..Default::default()
+            },
+        );
         let node = controller
             .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
             .unwrap();
@@ -135,7 +142,13 @@ fn n_mapa_reads_an_audio_bus_as_in_feedback_does() {
     for reblock in [None, Some(16)] {
         let (mut controller, _nrt, mut world) = engine(opts());
         controller.add_synthdef(writer.clone());
-        controller.add_synthdef_rate(ac.clone(), reblock, 1);
+        controller.add_synthdef_header(
+            ac.clone(),
+            SynthDefHeader {
+                reblock,
+                ..Default::default()
+            },
+        );
         let ac = controller
             .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
             .unwrap();

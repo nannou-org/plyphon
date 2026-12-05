@@ -1,6 +1,6 @@
 //! Loading reblock/resample out of a scsynth **version-3 binary SynthDef**:
 //! `plyphon::synthdef::read::parse` extracts the `Reblock`/`Resample` settings (the v3 trailing
-//! fields) and the `Controller` honours them via `add_synthdef_rate`. So a `.scsyndef` compiled with
+//! fields) and the `Controller` honours them via `add_synthdef_header`. So a `.scsyndef` built with
 //! `Reblock(16)` runs reblocked - byte-identical to the same def without it - and `blockSize == -1`
 //! (control-driven, which plyphon bakes at compile and so cannot support) falls back to no reblock.
 
@@ -70,8 +70,8 @@ fn opts() -> Options {
 /// Parse `blob`, add each def with its parsed graph-rate, start `sine`, and render.
 fn run_parsed(blob: &[u8]) -> Vec<f32> {
     let (mut c, _nrt, mut world) = engine(opts());
-    for (def, reblock, resample) in parse(blob).expect("parse") {
-        c.add_synthdef_rate(def, reblock, resample);
+    for (def, header) in parse(blob).expect("parse") {
+        c.add_synthdef_header(def, header);
     }
     c.synth_new("sine", ROOT_GROUP_ID, AddAction::Tail).unwrap();
     render(&mut world, 4096)
@@ -82,7 +82,7 @@ fn v3_reblock_field_is_parsed_and_honoured() {
     let reblocked = sine_scgf(16, 1.0);
     // parse pulls Reblock(16) off the v3 tail as `(Some(16), 1)`.
     let parsed = parse(&reblocked).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (Some(16), 1));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (Some(16), 1));
 
     // Running the parsed reblocked def is byte-identical to the same def with no reblock - the setting
     // is honoured end to end and (for this linear chain) transparent.
@@ -104,7 +104,7 @@ fn v3_reblock_field_is_parsed_and_honoured() {
 fn v3_resample_field_is_parsed_and_runs() {
     let resampled = sine_scgf(0, 2.0);
     let parsed = parse(&resampled).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (None, 2));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (None, 2));
     let out = run_parsed(&resampled);
     assert!(
         out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 0.1),
@@ -119,10 +119,54 @@ fn control_driven_reblock_falls_back_to_none() {
     // and runs *without* reblock.
     let blob = sine_scgf(-1, 1.0);
     let parsed = parse(&blob).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (None, 1));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (None, 1));
     let out = run_parsed(&blob);
     assert!(
         out.iter().any(|s| s.abs() > 0.1),
         "the fallback (no-reblock) def should still sound"
     );
+}
+
+#[test]
+fn local_buffers_come_from_a_v3_header_and_a_v2_def_has_none() {
+    // A version-3 def declares its local buffers (SC_GraphDef.cpp:398-403); a version 2 def has none,
+    // so its `LocalBuf(0, 1, 8)` outputs -1 (DelayUGens.cpp:620-625), as does a version-3 def with a
+    // count of -1, which scsynth reads signed and compares like 0.
+    let ugen = |name: &str, rate, inputs, outputs| Ugen {
+        name: name.to_string(),
+        rate,
+        special_index: 0,
+        inputs,
+        outputs,
+    };
+    let (k, u) = (
+        |index| Input::Constant { index },
+        |ugen| Input::Ugen { ugen, output: 0 },
+    );
+    let found = opts().max_buffers as f32;
+    for (num_local_bufs, version, expected) in [(1, 3, found), (-1, 3, -1.0), (0, 2, -1.0)] {
+        let def = SynthDef {
+            name: "sine".to_string(),
+            constants: vec![0.0, 1.0, 8.0],
+            ugens: vec![
+                ugen(
+                    "LocalBuf",
+                    Rate::Scalar,
+                    vec![k(0), k(1), k(2)],
+                    vec![Rate::Scalar],
+                ),
+                ugen("K2A", Rate::Audio, vec![u(0)], vec![Rate::Audio]),
+                ugen("Out", Rate::Audio, vec![k(0), u(1)], vec![]),
+            ],
+            num_local_bufs,
+            ..Default::default()
+        };
+        let blob = scgf::encode(&SynthDefFile {
+            version,
+            defs: vec![def],
+        })
+        .expect("encode");
+        assert_eq!(blob[4..8], version.to_be_bytes());
+        assert_eq!(run_parsed(&blob)[0], expected);
+    }
 }

@@ -1089,8 +1089,8 @@ impl OscDispatcher {
                     for blob in &blobs {
                         match plyphon::synthdef::read::parse(blob) {
                             Ok(defs) => {
-                                for (def, reblock, resample) in defs {
-                                    controller.add_synthdef_rate(def, reblock, resample);
+                                for (def, header) in defs {
+                                    controller.add_synthdef_header(def, header);
                                 }
                             }
                             Err(err) => {
@@ -1442,8 +1442,8 @@ impl OscDispatcher {
             _ => return Err(OscError::BadArguments("d_recv expects a blob")),
         };
         let defs = plyphon::synthdef::read::parse(blob).map_err(OscError::SynthDef)?;
-        for (def, reblock, resample) in defs {
-            controller.add_synthdef_rate(def, reblock, resample);
+        for (def, header) in defs {
+            controller.add_synthdef_header(def, header);
         }
         Ok(())
     }

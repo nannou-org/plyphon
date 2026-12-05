@@ -17,7 +17,8 @@
 //! there is no NRT work; only the `World` is kept. Identical on native and web.
 
 use plyphon::{
-    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec,
+    World, engine,
 };
 
 /// The chord: `(frequency Hz, modulation-index LFO rate Hz)`. Unrelated LFO rates make the voices
@@ -44,7 +45,13 @@ fn build(sample_rate: f32, channels: usize) -> World {
         ..Options::default()
     });
 
-    controller.add_synthdef(fbvoice_def(channels));
+    // One local audio bus channel, as sclang declares for `LocalIn.ar(1)`.
+    let num_local_audio_bus_channels = 1;
+    let header = SynthDefHeader {
+        num_local_audio_bus_channels,
+        ..Default::default()
+    };
+    controller.add_synthdef_header(fbvoice_def(channels), header);
     for (freq, lfo) in VOICES {
         if let Ok(voice) = controller.synth_new("fbvoice", ROOT_GROUP_ID, AddAction::Tail) {
             let _ = controller.set_control(voice, 0, freq); // parameter 0 = freq
@@ -71,7 +78,7 @@ fn fbvoice_def(channels: usize) -> SynthDef {
         ],
         units: vec![
             // 0: LocalIn.ar(1) - this voice's output from the previous block.
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
+            UnitSpec::new("LocalIn", Rate::Audio, vec![InputRef::Constant(0.0)], 1),
             // 1: SinOsc.kr(lfoRate) - the slow index LFO (-1..1).
             UnitSpec::new(
                 "SinOsc",

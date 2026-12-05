@@ -218,6 +218,34 @@ pub struct SynthDef {
     pub units: Vec<UnitSpec>,
 }
 
+/// A def's version-3 fields past its graph (SC_GraphDef.cpp:382-403): its `Reblock` and `Resample`
+/// and its local buffer and bus counts. A version 1 or 2 def has the default: none of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SynthDefHeader {
+    /// The graph's block size (`Reblock`), `None` for the World's.
+    pub reblock: Option<usize>,
+    /// The graph's oversample factor (`Resample`), `1` for none.
+    pub resample: usize,
+    /// How many local buffers the def's `LocalBuf`s index (scsynth's `mNumLocalSndBufs`).
+    pub num_local_bufs: usize,
+    /// The synth's local audio bus channels, for `LocalIn.ar`/`LocalOut.ar`.
+    pub num_local_audio_bus_channels: usize,
+    /// The synth's local control bus channels, for `LocalIn.kr`/`LocalOut.kr`.
+    pub num_local_control_bus_channels: usize,
+}
+
+impl Default for SynthDefHeader {
+    fn default() -> Self {
+        SynthDefHeader {
+            reblock: None,
+            resample: 1,
+            num_local_bufs: 0,
+            num_local_audio_bus_channels: 0,
+            num_local_control_bus_channels: 0,
+        }
+    }
+}
+
 impl SynthDef {
     /// Resolve the index of the parameter named `name`, if any.
     pub fn param_index(&self, name: &str) -> Option<usize> {
@@ -231,9 +259,8 @@ impl SynthDef {
     /// Runs entirely off the audio thread (the analogue of scsynth's `GraphDef_Recv`): it resolves
     /// the wiring, builds each unit's vtable + initial state image, and computes the per-graph block
     /// layout. `max_wire_bufs`/`max_unit_outputs` are the engine's shared-scratch capacities; a def
-    /// exceeding either fails here rather than on the audio thread. `reblock`/`resample` are the
-    /// graph's `Reblock`/`Resample` overrides (`None`/`1` for an ordinary def).
-    #[allow(clippy::too_many_arguments)]
+    /// exceeding either fails here rather than on the audio thread. `header` holds the graph's
+    /// `Reblock`/`Resample` and its local buffer and bus counts.
     pub fn compile(
         &self,
         registry: &UnitRegistry,
@@ -241,9 +268,15 @@ impl SynthDef {
         control: &RateInfo,
         max_wire_bufs: usize,
         max_unit_outputs: usize,
-        reblock: Option<usize>,
-        resample: usize,
+        header: &SynthDefHeader,
     ) -> Result<GraphDef, BuildError> {
+        let SynthDefHeader {
+            reblock,
+            resample,
+            num_local_bufs,
+            num_local_audio_bus_channels,
+            num_local_control_bus_channels,
+        } = *header;
         // The graph's control block: the World block, or a smaller power-of-two reblock (scsynth's
         // `Reblock(n)`) that divides it. The graph's units run at this finer rate.
         let block_size = match reblock {
@@ -302,29 +335,6 @@ impl SynthDef {
                 next_calc += 1;
             }
         }
-
-        // Pre-scan the feedback bus (`LocalIn`/`LocalOut`): at most one of each in v1. The bus width
-        // is the `LocalIn`'s output count; a `LocalOut` of another width writes nothing at run time.
-        let mut local_in_channels: Option<usize> = None;
-        let mut has_local_out = false;
-        for spec in &self.units {
-            match spec.name.as_str() {
-                "LocalIn" => {
-                    if local_in_channels.is_some() {
-                        return Err(BuildError::MultipleLocalBuses);
-                    }
-                    local_in_channels = Some(spec.num_outputs);
-                }
-                "LocalOut" => {
-                    if has_local_out {
-                        return Err(BuildError::MultipleLocalBuses);
-                    }
-                    has_local_out = true;
-                }
-                _ => {}
-            }
-        }
-        let num_local_channels = local_in_channels.unwrap_or(0);
 
         // Resolve each parameter. Every param's value lives in its control wire (`p`, the `/n_set`
         // and `control_value` target, scsynth's `mControls`), and its output in a wire of its own,
@@ -489,10 +499,8 @@ impl SynthDef {
         let mut demand_built: Vec<BuiltDemandUnit> = Vec::new();
         let mut demand_inputs: Vec<Box<[InputSource]>> = Vec::new();
         let mut max_outputs = 0usize;
-        // Graph-local buffers (`LocalBuf`), counted in unit order: each built unit that declares
-        // one gets the next declaration index (which the unit bakes into its state from
-        // `local_bufs_so_far`). Their storage is appended to each synth's block when it starts.
-        let mut num_local_bufs = 0usize;
+        // How many `LocalBuf`s came before each unit.
+        let mut local_bufs_so_far = 0usize;
         for (u, spec) in self.units.iter().enumerate() {
             let mut sources = Vec::with_capacity(spec.inputs.len());
             for input in &spec.inputs {
@@ -558,7 +566,7 @@ impl SynthDef {
                 rate: spec.rate,
                 num_outputs: spec.num_outputs,
                 special_index: spec.special_index,
-                local_bufs_so_far: num_local_bufs,
+                local_bufs_so_far,
             };
 
             if spec.rate == Rate::Demand {
@@ -580,11 +588,7 @@ impl SynthDef {
                     .get(&spec.name)
                     .ok_or_else(|| BuildError::UnknownUnit(spec.name.clone()))?;
                 let built = def.build(&build_ctx)?;
-                // Count a graph-local buffer declaration (`LocalBuf`), advancing the running
-                // declaration index (`local_bufs_so_far` above).
-                if built.local_buf.is_some() {
-                    num_local_bufs += 1;
-                }
+                local_bufs_so_far += built.local_buf.is_some() as usize;
                 calc_built.push(built);
                 calc_inputs.push(sources.into_boxed_slice());
                 calc_outputs.push(outputs_plan[u].clone());
@@ -646,7 +650,8 @@ impl SynthDef {
             &aux_slots,
             num_control_wires as usize,
             num_params,
-            num_local_channels,
+            num_local_audio_bus_channels,
+            num_local_control_bus_channels,
             num_local_bufs,
             lag_params.len(),
             audio_params.len(),
@@ -664,8 +669,8 @@ impl SynthDef {
         // Units that allocate from the engine's pool at synth start each get the next slot in the
         // per-instance allocation table, in calc order.
         let mut num_pool_slots = 0u32;
-        // `LocalBuf`s get their declaration index again, in the same calc order as the count above.
-        let mut local_buf_index = 0u32;
+        // `LocalBuf`s get their place again, in the same calc order as above.
+        let mut local_buf_place = 0u32;
         // Each constructor and calc returns at most one done action, besides the ops a unit pushes
         // per calc sample; a reblocked or resampled def calcs `ticks` times per World block.
         let ticks = (audio.block_size / block_size).max(1) * resample;
@@ -697,9 +702,9 @@ impl SynthDef {
                         num_pool_slots - 1
                     }),
                     cleared_output: b.cleared_output,
-                    local_buf: b.local_buf.map(|shape| {
-                        local_buf_index += 1;
-                        (local_buf_index - 1, shape)
+                    local_buf: b.local_buf.map(|request| {
+                        local_buf_place += 1;
+                        (local_buf_place - 1, request)
                     }),
                     inputs,
                     outputs,

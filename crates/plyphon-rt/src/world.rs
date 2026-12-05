@@ -1094,7 +1094,7 @@ impl World {
             layout.control.range(),
             layout.pmaps.range(),
             layout.done_flags.range(),
-            layout.local.range(),
+            layout.local_touched.off..layout.local_control.range().end,
             layout.local_buf_meta.range(),
             layout.amaps.range(),
             layout.lag_state.range(),
@@ -1116,11 +1116,11 @@ impl World {
         }
         // Every unit starts not-done (scsynth's `mDone = false`).
         done_bytes.fill(0);
-        // The feedback bus starts silent. Zeroed *once* here, never per block - it persists so a
-        // `LocalIn` reads what a `LocalOut` wrote last block (the one-block feedback delay).
+        // The local buses start silent and unwritten (scsynth's `Graph_Ctor`,
+        // SC_Graph.cpp:489-527), once here, never per block.
         local_bytes.fill(0);
-        // Every graph-local buffer (`LocalBuf`) starts without storage; each one's storage is
-        // appended to the block when it starts, on the first block.
+        // Every local buffer starts without storage; a `LocalBuf` appends its storage to the block
+        // when it starts, on the first block.
         lbuf_meta_bytes.fill(0);
         // Every audio param starts unmapped (`/n_mapa`).
         for m in cast_slice_mut::<u8, u32>(amap_bytes) {

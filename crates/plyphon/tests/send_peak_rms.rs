@@ -130,8 +130,7 @@ fn rejects_more_channels_than_the_carrier_holds() {
             &rate,
             64,
             32,
-            None,
-            1,
+            &Default::default(),
         )
         .err();
     assert_eq!(

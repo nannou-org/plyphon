@@ -12,7 +12,7 @@ use hashbrown::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::synthdef::{InputRef, Param, ParamName, SynthDef, UnitSpec};
+use crate::synthdef::{InputRef, Param, ParamName, SynthDef, SynthDefHeader, UnitSpec};
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
 
@@ -28,14 +28,25 @@ pub enum ReadError {
 }
 
 /// Parse SCgf bytes into plyphon [`SynthDef`]s (a file may contain several), each with its
-/// `(reblock, resample)` graph-rate overrides (scsynth's `Reblock`/`Resample`, version-3 fields).
-/// The authored `SynthDef` has no rate field, so the overrides ride alongside, for the caller to
-/// hand to [`Controller::add_synthdef_rate`](crate::Controller::add_synthdef_rate).
-pub fn parse(data: &[u8]) -> Result<Vec<(SynthDef, Option<usize>, usize)>, ReadError> {
+/// [`SynthDefHeader`]: the version-3 `Reblock`/`Resample` and local buffer and bus counts. The
+/// authored `SynthDef` has no such fields, so the header rides alongside, for the caller to hand to
+/// [`Controller::add_synthdef_header`](crate::Controller::add_synthdef_header).
+pub fn parse(data: &[u8]) -> Result<Vec<(SynthDef, SynthDefHeader)>, ReadError> {
     let file = scgf::parse(data)?;
     file.defs
         .iter()
-        .map(|def| Ok((convert(def)?, reblock_of(def), resample_of(def))))
+        .map(|def| {
+            let header = SynthDefHeader {
+                reblock: reblock_of(def),
+                resample: resample_of(def),
+                // scsynth allocates only for a count above 0 (SC_Graph.cpp:479-527), and every
+                // compare against a negative count fails as it does against 0.
+                num_local_bufs: def.num_local_bufs.max(0) as usize,
+                num_local_audio_bus_channels: def.num_local_audio_bus_channels.max(0) as usize,
+                num_local_control_bus_channels: def.num_local_control_bus_channels.max(0) as usize,
+            };
+            Ok((convert(def)?, header))
+        })
         .collect()
 }
 

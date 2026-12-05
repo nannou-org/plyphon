@@ -292,17 +292,126 @@ fn fft_frames_carry_the_chain_buffer_number() {
 }
 
 #[test]
-fn a_window_other_than_the_chain_buffer_leaves_the_fft_idle() {
-    // scsynth zero-pads a window smaller than the buffer; plyphon does not, so the FFT never
-    // starts and outputs `-1` (no frame) like scsynth's failed `FFTBase_Ctor`. The same holds for a
-    // window that is not a power of two.
-    for winsize in [512.0, 1000.0] {
-        let (out, _) = fft_signal(opts(), fft_signal_def(winsize, false), FFT_SIZE, true, 4096);
-        assert!(
-            out[64..].iter().all(|&s| s == -1.0),
-            "winsize {winsize}: no frames"
-        );
+fn a_failed_fft_constructor_leaves_the_fft_idle() {
+    // `FFTBase_Ctor` fails on a window that is not a power of two (FFT_UGens.cpp:126-128), and the
+    // FFT outputs `-1` (no frame).
+    let (out, _) = fft_signal(opts(), fft_signal_def(1000.0, false), FFT_SIZE, true, 4096);
+    assert!(out[64..].iter().all(|&s| s == -1.0), "no frames");
+    // A negative or NaN buffer number (x86 casts NaN to `INT_MIN`) finds no buffer
+    // (FFT_UGens.cpp:81-83), and a 32-sample buffer is not a whole number of blocks (:129-131).
+    for (bufnum, samples) in [(-1.0, FFT_SIZE), (f32::NAN, FFT_SIZE), (0.0, 32)] {
+        let mut def = fft_signal_def(0.0, false);
+        def.units[1].inputs[0] = InputRef::Constant(bufnum);
+        let (out, _) = fft_signal(opts(), def, samples, true, 4096);
+        assert!(out[64..].iter().all(|&s| s == -1.0), "{bufnum}, {samples}");
     }
+}
+
+/// scsynth's chain below at the picked `IFFT.ar` samples and blocks 9-15 of `IFFT.kr`, from
+/// FFT_UGens.cpp and SC_fftlib.cpp compiled at ad64eee with FFTW (harness dev-fft/fft.cpp). The
+/// tests allow the rounding by which FFTW and `realfft` differ.
+const PADDED_AR: [(usize, f32); 11] = [
+    (576, 2.9802322e-08),
+    (577, -1.4163554e-05),
+    (639, 0.10660093),
+    (640, -0.03661167),
+    (671, 0.09468874),
+    (704, 0.2265625),
+    (754, -0.54944474),
+    (775, 0.49718794),
+    (832, 0.421875),
+    (959, -0.9374823),
+    (980, 1.25),
+];
+const PADDED_KR: [f32; 7] = [
+    0.00017486745,
+    0.00019258144,
+    -2.971408e-05,
+    -0.00017729116,
+    0.00018477289,
+    0.0017492927,
+    0.003395556,
+];
+
+#[test]
+fn a_zero_padded_chain_matches_scsynth() {
+    // `FFT(0, in, 0.3, 2, active, 512)` over a 1024-sample buffer, then `IFFT.ar(_, NaN, 512)` and
+    // `IFFT.kr(_, -5, 512)`. The hop truncates to 153 samples and rounds down to 128
+    // (FFT_UGens.cpp:157-168); `active` is 0 for 8 blocks, whose frames still shunt the input
+    // (:202-232); wintype 2 clips to Hann and NaN casts to `INT_MIN`, rectangular. The window is
+    // zero-padded to the buffer, and `IFFT` leaves its time-domain frame in the buffer
+    // (SC_fftlib.cpp:379-470), which the control-rate `IFFT` then transforms, one sample per block.
+    let c = InputRef::Constant;
+    let u = |unit, output| InputRef::Unit { unit, output };
+    let fft = vec![c(0.0), u(0, 0), c(0.3), c(2.0), u(0, 1), c(512.0)];
+    let units = vec![
+        UnitSpec::new("In", Rate::Audio, vec![c(3.0)], 2),
+        UnitSpec::new("FFT", Rate::Control, fft, 1),
+        UnitSpec::new("IFFT", Rate::Audio, vec![u(1, 0), c(f32::NAN), c(512.0)], 1),
+        UnitSpec::new("IFFT", Rate::Control, vec![u(1, 0), c(-5.0), c(512.0)], 1),
+        UnitSpec::new("K2A", Rate::Audio, vec![u(1, 0)], 1),
+        UnitSpec::new("K2A", Rate::Audio, vec![u(3, 0)], 1),
+        UnitSpec::new(
+            "Out",
+            Rate::Audio,
+            vec![c(0.0), u(2, 0), u(4, 0), u(5, 0)],
+            0,
+        ),
+    ];
+    let (mut controller, _nrt, mut world) = engine(Options {
+        output_channels: 3,
+        input_channels: 2,
+        ..opts()
+    });
+    let buffer = Buffer::from_interleaved(vec![0.0; FFT_SIZE], 1, SR);
+    controller.buffer_set(0, Box::new(buffer)).unwrap();
+    let name = "fft-chain".to_string();
+    controller.add_synthdef(SynthDef {
+        name,
+        params: vec![],
+        units,
+    });
+    controller
+        .synth_new("fft-chain", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let input: Vec<f32> = (0..1088)
+        .flat_map(|k| [((k * 37) % 101 - 50) as f32 / 64.0, (k >= 512) as u8 as f32])
+        .collect();
+    let mut out = vec![0.0; 3 * 1088];
+    world.fill_duplex(&mut out, 3, &input, 2);
+
+    // `K2A` starts each block at the previous block's value.
+    let chain: Vec<f32> = (1..17).map(|b| out[3 * 64 * b + 1]).collect();
+    assert_eq!(
+        chain,
+        [[-1.0; 8].as_slice(), &[-1.0, 0.0].repeat(4)].concat()
+    );
+    for (k, want) in PADDED_AR {
+        assert!((out[3 * k] - want).abs() < 5e-7, "{k}: {}", out[3 * k]);
+    }
+    for (b, want) in (10..17).zip(PADDED_KR) {
+        let got = out[3 * 64 * b + 2];
+        assert!((got - want).abs() < 1e-8, "block {b}: {got}");
+    }
+}
+
+#[test]
+fn an_fft_with_a_constant_input_takes_one_sample_per_block() {
+    // `m_numSamples` is 1 unless `in` is audio-rate (FFT_UGens.cpp:183-187): a 64-sample hop over
+    // a 128-sample buffer takes 64 blocks. `K2A` starts each block at the previous block's value.
+    let mut def = fft_signal_def(0.0, false);
+    def.units[1].inputs[1] = InputRef::Constant(0.25);
+    let (out, _) = fft_signal(opts(), def, 128, true, 200 * 64);
+    let frames: Vec<usize> = (1..200).filter(|b| out[b * 64] >= 0.0).collect();
+    assert_eq!(frames, [64, 128, 192]);
+}
+
+#[test]
+fn an_fft_past_the_largest_transform_is_done() {
+    // `FFTBase_Ctor` accepts a 2^19-sample buffer (FFT_UGens.cpp:78-141), `scfft_create` refuses
+    // it (SC_fftlib.cpp:273-274), and `ClearFFTUnitIfMemFailed` marks the unit done.
+    let (_, events) = fft_signal(opts(), fft_signal_def(0.0, true), 1 << 19, true, 256);
+    assert!(events.iter().any(|e| matches!(e, Event::NodeEnded(_))));
 }
 
 #[test]
@@ -315,14 +424,16 @@ fn an_fft_started_before_its_chain_buffer_stays_idle() {
 
 #[test]
 fn a_failed_fft_allocation_outputs_no_frames_and_marks_the_unit_done() {
-    // A unit pool too small for the FFT's rings: scsynth's `ClearFFTUnitIfMemFailed` switches the
-    // unit to `FFT_ClearUnitOutputs` (`-1`, so no downstream unit sees a frame) and sets its done
-    // flag, which `Done` reads.
+    // A unit pool too small for the FFT's buffers: scsynth's `ClearFFTUnitIfMemFailed` keeps the
+    // buffer number `FFTBase_Ctor` output, which `K2A` starts from, switches the unit to
+    // `FFT_ClearUnitOutputs` (`-1`, so no downstream unit sees a frame) and sets its done flag,
+    // which `Done` reads.
     let small = Options {
         unit_pool_bytes: 1024,
         ..opts()
     };
     let (out, _) = fft_signal(small, fft_signal_def(0.0, false), FFT_SIZE, true, 4096);
+    assert_eq!(out[0], 0.0, "buffer 0 from the constructor");
     assert!(out[64..].iter().all(|&s| s == -1.0), "no frames");
 
     let (_, events) = fft_signal(small, fft_signal_def(0.0, true), FFT_SIZE, true, 256);

@@ -9,21 +9,7 @@ use crate::unit::io::sample_channel;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::math;
-use plyphon_dsp::ops;
 use plyphon_dsp::rate::Rate;
-
-/// `ln(0.001)` - the decay target scsynth uses for its `-60 dB time` smoothing coefficients.
-const LOG001: f32 = -6.907_755;
-
-/// A first-order smoothing coefficient: the per-sample multiplier that decays to 0.001 over `time`
-/// seconds (0 for an immediate response).
-fn smoothing_coef(time: f32, sample_rate: f32) -> f32 {
-    if time > 0.0 {
-        math::exp(LOG001 / (time * sample_rate))
-    } else {
-        0.0
-    }
-}
 
 /// `MulAdd.ar/kr(in, mul, add)`: `in * mul + add`, a fused scale-and-offset. `in` may be audio- or
 /// control-rate; `mul`/`add` are taken at control rate.
@@ -306,86 +292,97 @@ impl UnitDef for LagCascadeCtor {
     }
 }
 
-/// `Amplitude.ar/kr(in, attackTime, releaseTime)`: an amplitude follower tracking the peak magnitude
-/// of `in`, rising with `attackTime` and falling with `releaseTime` (both default 0.01 s).
+/// `Amplitude.ar/kr(in, attackTime, releaseTime)`: an amplitude follower tracking the magnitude of
+/// `in`, rising with `attackTime` and falling with `releaseTime`.
+///
+/// A port of scsynth's `Amplitude_next*`: each coefficient is `exp(log(0.1) / (time * sr))` in double
+/// at the unit's own rate, stored as `f32`, and a control-rate unit over an audio input still steps
+/// over every input sample. With a scalar attack and release time the coefficients are fixed by the
+/// constructor; otherwise each is recomputed when its time changes.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Amplitude {
-    attack_time: f32,
-    release_time: f32,
-    attack_coef: f32,
-    release_coef: f32,
-    prev: f32,
+    /// The attack and release times the coefficients were made from, `NaN` where scsynth leaves them
+    /// uninitialised for `Amplitude_next_kk`'s first compare (undefined behaviour).
+    clamp_in: f32,
+    relax_in: f32,
+    clamp_coef: f32,
+    relax_coef: f32,
+    previn: f32,
+    /// `0`/`1`: whether the attack or release time is not scalar-rate (`Amplitude_next_kk`).
+    kk: u32,
 }
 
 impl Amplitude {
     const IN: usize = 0;
     const ATTACK: usize = 1;
     const RELEASE: usize = 2;
+
+    /// `exp(log1 / (time * SAMPLERATE))`, `log1` being scsynth's `std::log(0.1)`.
+    fn coef(ctx: &ProcessCtx<'_>, time: f32) -> f32 {
+        math::exp(-2.302_585_092_994_045_5 / (time as f64 * ctx.own.sample_rate)) as f32
+    }
+
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>) {
+        if self.kk != 0 {
+            let (clamp, relax) = (
+                ctx.ins.control(Self::ATTACK),
+                ctx.ins.control(Self::RELEASE),
+            );
+            if clamp != self.clamp_in {
+                (self.clamp_coef, self.clamp_in) = (Self::coef(ctx, clamp), clamp);
+            }
+            if relax != self.relax_in {
+                (self.relax_coef, self.relax_in) = (Self::coef(ctx, relax), relax);
+            }
+        }
+        let (clamp_coef, relax_coef) = (self.clamp_coef, self.relax_coef);
+        let mut previn = self.previn;
+        let mut step = |x: f32| {
+            let val = x.abs();
+            let coef = if val < previn { relax_coef } else { clamp_coef };
+            previn = val + (previn - val) * coef;
+            previn
+        };
+        // An audio-rate unit over a control-rate input steps once: scsynth reads the block from the
+        // input's scalar (undefined behaviour).
+        let input = ctx.ins.signal(Self::IN);
+        let out = ctx.outs.audio(0);
+        if out.len() < input.len() {
+            // `Amplitude_next_atok`: a control-rate unit steps over the whole audio block.
+            for &x in input {
+                out[0] = step(x);
+            }
+        } else {
+            for (o, &x) in out.iter_mut().zip(input) {
+                *o = step(x);
+            }
+        }
+        self.previn = previn;
+    }
 }
 
 impl Unit for Amplitude {
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // The follower steps once per *input* sample: at the audio rate for an audio input - a kr
-        // instance still consumes the whole block (scsynth's `Amplitude_next_atok`) - else at the
-        // unit's own rate.
-        let in_audio = ctx.ins.rate(Self::IN) == Rate::Audio;
-        let sample_rate = if in_audio {
-            ctx.audio.sample_rate
-        } else {
-            ctx.own.sample_rate
-        } as f32;
-        let attack = if ctx.ins.len() > Self::ATTACK {
-            ctx.ins.control(Self::ATTACK)
-        } else {
-            0.01
-        };
-        let release = if ctx.ins.len() > Self::RELEASE {
-            ctx.ins.control(Self::RELEASE)
-        } else {
-            0.01
-        };
-        if attack != self.attack_time {
-            self.attack_coef = smoothing_coef(attack, sample_rate);
-            self.attack_time = attack;
-        }
-        if release != self.release_time {
-            self.release_coef = smoothing_coef(release, sample_rate);
-            self.release_time = release;
-        }
-        let (attack_coef, release_coef) = (self.attack_coef, self.release_coef);
-        let mut prev = self.prev;
-        // Rise quickly (attack) when the level grows, fall slowly (release) when it shrinks.
-        let step = |prev: &mut f32, x: f32| {
-            let val = x.abs();
-            let coef = if val < *prev {
-                release_coef
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        let coef = |time: f32| {
+            if time == 0.0 {
+                0.0
             } else {
-                attack_coef
-            };
-            *prev = coef * (*prev - val) + val;
+                Self::coef(ctx, time)
+            }
         };
-        let out = ctx.outs.audio(0);
-        if in_audio && out.len() < ctx.ins.audio(Self::IN).len() {
-            // A kr instance over an audio input still consumes every input sample and publishes
-            // the final follower value.
-            for &x in ctx.ins.audio(Self::IN) {
-                step(&mut prev, x);
-            }
-            out[0] = prev;
-        } else if in_audio {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                step(&mut prev, x);
-                *o = prev;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                step(&mut prev, x);
-                *o = prev;
-            }
-        }
-        self.prev = ops::zapgremlins(prev);
+        self.clamp_coef = coef(ctx.ins.control(Self::ATTACK));
+        self.relax_coef = coef(ctx.ins.control(Self::RELEASE));
+        self.previn = ctx.ins.control(Self::IN).abs();
+        let kk = self.kk;
+        self.kk = 0;
+        self.next(ctx);
+        self.kk = kk;
+        DoneAction::Nothing
+    }
+
+    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.next(ctx);
         DoneAction::Nothing
     }
 }
@@ -394,13 +391,18 @@ impl Unit for Amplitude {
 pub struct AmplitudeCtor;
 
 impl UnitDef for AmplitudeCtor {
-    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        if ctx.input_rates.len() < 3 {
+            return Err(BuildError::WrongInputCount);
+        }
+        let scalar = |i: usize| ctx.input_rates[i] == Rate::Scalar;
         Ok(unit_spec(Amplitude {
-            attack_time: -1.0,
-            release_time: -1.0,
-            attack_coef: 0.0,
-            release_coef: 0.0,
-            prev: 0.0,
+            clamp_in: f32::NAN,
+            relax_in: f32::NAN,
+            clamp_coef: 0.0,
+            relax_coef: 0.0,
+            previn: 0.0,
+            kk: !(scalar(Amplitude::ATTACK) && scalar(Amplitude::RELEASE)) as u32,
         }))
     }
 }

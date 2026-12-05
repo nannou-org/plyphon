@@ -3,15 +3,15 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::demand::dbufwr::{frame, get_buf, looping};
 use crate::unit::demand::{BuiltDemandUnit, DemandCtx, DemandUnit, demand_unit_spec};
 use crate::unit::registry::{BuildContext, DemandUnitDef};
-use plyphon_dsp::buffer::sc_loop;
 
-/// `Dbufrd(bufnum, phase, loop)`: on each demand, reads one sample from buffer `bufnum` at the
-/// (truncated) flat index `phase`, wrapping into the buffer (or clamping to the ends when `loop` is 0)
-/// with scsynth's [`sc_loop`]. `phase` is typically itself a demand source (e.g. `Dseries`); when it is
-/// exhausted (`NaN`) the read returns `NaN` too. A missing or empty buffer yields `0`. Like scsynth it
-/// indexes the interleaved sample array flat, so it is a single-value reader (the mono case).
+/// `Dbufrd(bufnum, phase, loop)`: on each demand, reads channel 0 of frame `phase` (truncated) of
+/// buffer `bufnum`, wrapping into the buffer, or clamping to its ends when `loop` is 0. A port of
+/// scsynth's `Dbufrd_next` (DemandUGens.cpp:2236-2260), in its order of pulls: `loop`, `bufnum`, then
+/// `phase`. An exhausted (`NaN`) `bufnum` or `phase` returns `NaN`; a missing buffer returns 0. A
+/// reset resets `phase` only past the same checks, which set the output instead.
 ///
 /// Stateless: each read is computed fresh, so the `Pod` state is just padding for a non-zero slot.
 #[repr(C)]
@@ -28,28 +28,37 @@ impl Dbufrd {
 
 impl DemandUnit for Dbufrd {
     fn reset(&mut self, ctx: &mut DemandCtx<'_>) {
-        ctx.reset(Self::BUFNUM);
-        ctx.reset(Self::PHASE);
         ctx.reset(Self::LOOP);
+        let fbufnum = ctx.reset(Self::BUFNUM);
+        match get_buf(ctx, fbufnum) {
+            Ok(_) => _ = ctx.reset(Self::PHASE),
+            Err(out) => ctx.set_output(out),
+        }
+    }
+
+    fn init(&mut self, ctx: &mut DemandCtx<'_>) {
+        self.reset(ctx);
+        ctx.set_output(0.0);
     }
 
     fn produce(&mut self, ctx: &mut DemandCtx<'_>) -> f32 {
-        let bufnum = ctx.demand(Self::BUFNUM);
+        let looping = looping(ctx.demand(Self::LOOP));
+        let fbufnum = ctx.demand(Self::BUFNUM);
+        let bufnum = match get_buf(ctx, fbufnum) {
+            Ok(bufnum) => bufnum,
+            Err(out) => return out,
+        };
         let phase = ctx.demand(Self::PHASE);
         if phase.is_nan() {
             return f32::NAN;
         }
-        let looping = ctx.demand(Self::LOOP) != 0.0;
-        let bufnum = bufnum.max(0.0) as usize;
-        match ctx.buffer(bufnum) {
-            Some(buffer) if buffer.num_frames() > 0 => {
-                // `loopMax`: whole buffer when looping, last frame when not (scsynth's bound).
-                let loop_max = (buffer.num_frames() - usize::from(!looping)) as f64;
-                let (index, _) = sc_loop(phase as f64, loop_max, looping);
-                buffer.data().get(index as usize).copied().unwrap_or(0.0)
-            }
-            _ => 0.0,
-        }
+        let Some(buffer) = ctx.buffer(bufnum) else {
+            return 0.0;
+        };
+        let index = frame(phase, buffer.num_frames(), buffer.num_channels(), looping);
+        // A read off the buffer, undefined behaviour in scsynth, gives 0. A phase that loops to NaN
+        // lands there unless the channel count is even, which wraps it to frame 0.
+        buffer.data().get(index).copied().unwrap_or(0.0)
     }
 }
 
@@ -58,7 +67,7 @@ pub struct DbufrdCtor;
 
 impl DemandUnitDef for DbufrdCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltDemandUnit, BuildError> {
-        if ctx.input_rates.len() != 3 {
+        if ctx.input_rates.len() < 3 {
             return Err(BuildError::WrongInputCount);
         }
         Ok(demand_unit_spec(Dbufrd { _pad: 0 }))

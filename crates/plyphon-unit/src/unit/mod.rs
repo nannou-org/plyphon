@@ -243,10 +243,11 @@ pub use info::{BufInfo, BufInfoKind, Info, InfoKind};
 pub use input::In;
 pub use io::{
     audio_channel_mut, audio_in, audio_in_touched, audio_out, audio_out_decimated,
-    audio_replace_decimated, audio_touch, buffer_at, buffer_at_mut, buffer_pair_mut,
-    control_crossfade, control_in, control_in_touched, control_out, control_replace, local_in,
-    local_out, num_audio_buses, num_buffers, num_control_buses, num_input_buses, num_output_buses,
-    recording_at_mut, stream_at_mut,
+    audio_replace_decimated, audio_touch, buffer_at, buffer_at_mut, buffer_lookup,
+    buffer_lookup_mut, buffer_number, buffer_pair_mut, control_crossfade, control_in,
+    control_in_touched, control_out, control_replace, local_in, local_out, num_audio_buses,
+    num_buffers, num_control_buses, num_input_buses, num_output_buses, recording_at_mut,
+    stream_at_mut,
 };
 pub use lf::{Impulse, LFPulse, LFSaw};
 pub use line::Line;
@@ -255,7 +256,7 @@ pub use local_io::{LocalIn, LocalOut};
 pub use node_ctl::{Done, Free, Pause, SelfTrig, WhenDone};
 pub use noise::WhiteNoise;
 pub use out::{OffsetOut, Out};
-pub use pan::Pan2;
+pub use pan::StereoPan;
 pub use play_buf::PlayBuf;
 #[cfg(feature = "fft")]
 pub use pv_mag_mul::PvMagMul;
@@ -471,56 +472,88 @@ impl<'a> NodeOpSink<'a> {
     }
 }
 
-/// A synth's private feedback bus for `LocalIn`/`LocalOut` - scsynth's local buffers. It lives in the
-/// per-instance pool block and **persists across blocks**, so a `LocalIn` reads the value the
-/// `LocalOut` wrote *last* block (a one-block feedback delay). Channel-major: channel `ch` occupies
-/// `data[ch*block_size .. (ch+1)*block_size]`. Units touch it only through the crate-private
-/// [`io::local_in`]/[`io::local_out`] free fns.
+/// A synth's local audio and control buses for `LocalIn`/`LocalOut` - scsynth's `mLocalAudioBus`
+/// and `mLocalControlBus`, as many channels as the def's header declares. They live in the
+/// per-instance pool block and **persist across blocks**. Each channel is stamped with the tick a
+/// `LocalOut` last wrote it, so a `LocalIn` reads what was written this tick or the one before.
+/// Units touch them only through the [`io::local_in`]/[`io::local_out`] free fns.
 pub struct LocalBus<'a> {
-    data: &'a mut [f32],
+    audio: &'a mut [f32],
+    control: &'a mut [f32],
+    touched: &'a mut [u64],
     block_size: usize,
+    counter: u64,
 }
 
 impl<'a> LocalBus<'a> {
-    /// Wrap the block's local-bus span. Used by the synth process loop.
-    pub fn new(data: &'a mut [f32], block_size: usize) -> Self {
-        LocalBus { data, block_size }
-    }
-
-    /// Number of local channels (0 when the synth has no `LocalIn`/`LocalOut`).
-    pub fn num_channels(&self) -> usize {
-        self.data.len().checked_div(self.block_size).unwrap_or(0)
-    }
-
-    /// Local channel `ch` for this block (read), or an empty slice if out of range.
-    pub(crate) fn channel(&self, ch: usize) -> &[f32] {
-        if ch < self.num_channels() {
-            let start = ch * self.block_size;
-            &self.data[start..start + self.block_size]
-        } else {
-            &[]
+    /// Wrap the block's local bus spans for the tick `counter`: scsynth's `bufCounter * numTicks +
+    /// tickCounter`, plus one. Used by the synth process loop.
+    pub fn new(
+        audio: &'a mut [f32],
+        control: &'a mut [f32],
+        touched: &'a mut [u64],
+        block_size: usize,
+        counter: u64,
+    ) -> Self {
+        LocalBus {
+            audio,
+            control,
+            touched,
+            block_size,
+            counter,
         }
     }
 
-    /// Local channel `ch` for this block (write), or `None` if out of range.
-    pub(crate) fn channel_mut(&mut self, ch: usize) -> Option<&mut [f32]> {
-        if ch < self.num_channels() {
-            let start = ch * self.block_size;
-            Some(&mut self.data[start..start + self.block_size])
-        } else {
-            None
+    /// Number of local audio (`audio`) or control bus channels.
+    pub fn num_channels(&self, audio: bool) -> usize {
+        match audio {
+            true => self.audio.len() / self.block_size,
+            false => self.control.len(),
         }
+    }
+
+    /// The samples and stamp of channel `ch`, if the bus has it.
+    fn channel(&self, audio: bool, ch: usize) -> Option<(core::ops::Range<usize>, usize)> {
+        (ch < self.num_channels(audio)).then(|| match audio {
+            true => (ch * self.block_size..(ch + 1) * self.block_size, ch),
+            false => (ch..ch + 1, self.num_channels(true) + ch),
+        })
+    }
+
+    /// Channel `ch`, if a `LocalOut` wrote it this tick or the one before.
+    pub(crate) fn read(&self, audio: bool, ch: usize) -> Option<&[f32]> {
+        let (range, stamp) = self.channel(audio, ch)?;
+        let bus: &[f32] = if audio { self.audio } else { self.control };
+        (self.counter.wrapping_sub(self.touched[stamp]) <= 1).then(|| &bus[range])
+    }
+
+    /// Copy `src` over channel `ch`, or add it to what a `LocalOut` wrote this tick.
+    pub(crate) fn write(&mut self, audio: bool, ch: usize, src: &[f32]) {
+        let Some((range, stamp)) = self.channel(audio, ch) else {
+            return;
+        };
+        let accum = self.touched[stamp] == self.counter;
+        let bus = if audio {
+            &mut self.audio[range]
+        } else {
+            &mut self.control[range]
+        };
+        for (b, &s) in bus.iter_mut().zip(src) {
+            *b = if accum { *b + s } else { s };
+        }
+        self.touched[stamp] = self.counter;
     }
 }
 
-/// A synth's graph-local buffers (`LocalBuf`) for the block - plyphon's port of scsynth's
-/// `parent->mLocalSndBufs`. The sample storage and each buffer's [`LocalBufMeta`] live in the
-/// per-instance pool block and **persist across blocks**; each `LocalBuf` records its shape there
-/// when the synth starts. A local buffer's number is `buffer-table capacity + index`, and the io
-/// free fns ([`buffer_at`]/[`buffer_at_mut`]/[`buffer_pair_mut`]) resolve such a number here, so
-/// every buffer consumer works on local buffers unchanged. Empty for synths with no `LocalBuf`.
+/// A synth's local buffers for the block - plyphon's port of scsynth's `parent->mLocalSndBufs`, as
+/// many as the def's header declares. The sample storage and each buffer's [`LocalBufMeta`] live in
+/// the per-instance pool block and **persist across blocks**; the `LocalBuf` naming a buffer
+/// records its shape there when the synth starts. A local buffer's number is `buffer-table
+/// capacity + index`, and the io free fns ([`buffer_at`]/[`buffer_at_mut`]/[`buffer_pair_mut`])
+/// resolve such a number here, so every buffer consumer works on local buffers unchanged. Empty for
+/// a def with none.
 pub struct LocalBufs<'a> {
-    /// Each local buffer's record, in declaration order.
+    /// Each local buffer's record, by local buffer number.
     meta: &'a mut [LocalBufMeta],
     /// The sample storage: every local buffer packed at its record's offset.
     samples: &'a mut [f32],
@@ -548,7 +581,7 @@ impl<'a> LocalBufs<'a> {
         }
     }
 
-    /// Number of graph-local buffers.
+    /// Number of local buffers (scsynth's `mNumLocalSndBufs`).
     pub fn len(&self) -> usize {
         self.meta.len()
     }
@@ -558,17 +591,17 @@ impl<'a> LocalBufs<'a> {
         self.meta.is_empty()
     }
 
-    /// Whether local buffer `index` has storage: its `LocalBuf` has started and its allocation
-    /// succeeded.
-    pub fn is_live(&self, index: usize) -> bool {
-        self.meta.get(index).is_some_and(|meta| meta.live != 0)
+    /// `0` while local buffer `index` has no storage, else one more than the place of the
+    /// `LocalBuf` that allocated it.
+    pub fn owner(&self, index: usize) -> u32 {
+        self.meta.get(index).map_or(0, |meta| meta.owner)
     }
 
     /// The record and sample range of local buffer `index`, if it has storage. The bounds checks
     /// keep the accessors below panic-free on the audio thread even for a malformed record.
     fn range(&self, index: usize) -> Option<(LocalBufMeta, core::ops::Range<usize>)> {
         let meta = *self.meta.get(index)?;
-        if meta.live == 0 {
+        if meta.owner == 0 {
             return None;
         }
         let len = (meta.channels as usize).checked_mul(meta.frames as usize)?;
@@ -660,9 +693,10 @@ enum AuxInner<'a> {
 /// through [`Aux::alloc`].
 pub trait AuxAlloc {
     /// Allocate `bytes` for this unit unless it already has memory. Returns whether the unit now has
-    /// memory; `false` means the pool could not satisfy the request, and the engine silences the unit
-    /// (scsynth's `ClearUnitOnMemFailed`).
-    fn alloc(&mut self, bytes: usize) -> bool;
+    /// memory; `false` means the pool could not satisfy the request, and the engine then silences
+    /// the unit (scsynth's `ClearUnitOnMemFailed`) if `silence`, else leaves it running without
+    /// memory.
+    fn alloc(&mut self, bytes: usize, silence: bool) -> bool;
 
     /// This unit's memory: empty until [`alloc`](Self::alloc) succeeds.
     fn bytes(&mut self) -> &mut [u8];
@@ -689,9 +723,20 @@ impl<'a> Aux<'a> {
     /// request (or the unit cannot allocate): the unit then outputs silence for the rest of its life,
     /// as scsynth's `ClearUnitIfMemFailed` does.
     pub fn alloc(&mut self, bytes: usize) -> bool {
+        self.allocate(bytes, true)
+    }
+
+    /// [`alloc`](Self::alloc) for a unit that handles a failed allocation itself: the engine leaves
+    /// it running without memory, as scsynth's `ClearFFTUnitIfMemFailed` keeps the outputs its
+    /// constructor wrote.
+    pub fn try_alloc(&mut self, bytes: usize) -> bool {
+        self.allocate(bytes, false)
+    }
+
+    fn allocate(&mut self, bytes: usize, silence: bool) -> bool {
         match &mut self.inner {
             AuxInner::Bytes(b) => !b.is_empty(),
-            AuxInner::Pending(a) => a.alloc(bytes),
+            AuxInner::Pending(a) => a.alloc(bytes, silence),
         }
     }
 
@@ -798,8 +843,8 @@ pub struct ProcessCtx<'a> {
     /// Sink for node operations (`Free`/`Pause` by id) a unit emits this block, applied once the
     /// synth's block is computed. Most units ignore it.
     pub node_ops: NodeOpSink<'a>,
-    /// The synth's private feedback bus (`LocalIn`/`LocalOut`). Empty for synths with no local bus;
-    /// most units ignore it.
+    /// The synth's local buses (`LocalIn`/`LocalOut`). Empty for synths with no local bus; most
+    /// units ignore it.
     pub local: LocalBus<'a>,
     /// The synth's graph-local buffers (`LocalBuf`). The buffer io free fns take this alongside
     /// [`buffers`](Self::buffers) so a past-capacity buffer number resolves here transparently.
@@ -1166,11 +1211,10 @@ pub struct BuiltUnit {
     /// Alignment the aux region needs (e.g. `align_of::<f32>()` for an `f32` delay line). Ignored
     /// when `aux_bytes == 0`.
     pub aux_align: usize,
-    /// `Some(shape)` when this unit declares a graph-local buffer (`LocalBuf`): the function that
-    /// reads the buffer's `(channels, frames)` from the unit's inputs when the synth starts. The
-    /// compile loop numbers the declarations in unit order; on the first block the synth appends
-    /// each one's storage to its block. `None` for every other unit.
-    pub local_buf: Option<LocalBufShapeFn>,
+    /// `Some(request)` for a `LocalBuf`: the function that reads the local buffer it allocates
+    /// from the unit's inputs when the synth starts, whose storage the synth then appends to its
+    /// block. `None` for every other unit.
+    pub local_buf: Option<LocalBufRequestFn>,
     /// The most node ops this unit pushes to [`ProcessCtx::node_ops`] per calc sample, besides the
     /// done action it returns. Sizes the World's node-op buffer, as scsynth applies every one.
     pub node_ops_per_sample: usize,
@@ -1186,9 +1230,9 @@ impl BuiltUnit {
     }
 }
 
-/// Reads a `LocalBuf`'s `(channels, frames)` from its inputs as its constructor runs (scsynth's
-/// `(int)IN0(0), (int)IN0(1)` in `LocalBuf_Ctor`).
-pub type LocalBufShapeFn = fn(&Inputs<'_>) -> (f32, f32);
+/// Reads the local buffer a `LocalBuf` allocates, as `(number, channels, frames)`, from its inputs
+/// and the def's local buffer count as its constructor runs; `None` when it allocates none.
+pub type LocalBufRequestFn = fn(&Inputs<'_>, usize) -> Option<(usize, u32, u32)>;
 
 /// Build a [`BuiltUnit`] from an initial unit state. The thunks are monomorphised for `T` here, so a
 /// [`UnitDef`] only constructs its initial state and hands it to this helper.
@@ -1238,13 +1282,13 @@ pub fn unit_spec_pool<T: Unit>(state: T) -> BuiltUnit {
     }
 }
 
-/// Build a [`BuiltUnit`] that declares a graph-local buffer - what a `LocalBuf` returns from its
-/// build. `shape` reads the buffer's `(channels, frames)` from the unit's inputs on the synth's
-/// first block, just before the unit runs, and the synth appends that much storage to its block
-/// then, as scsynth's `LocalBuf_Ctor` `RTAlloc`s it; any input, wired or constant, can size it.
-pub fn unit_spec_local_buf<T: Unit>(state: T, shape: LocalBufShapeFn) -> BuiltUnit {
+/// Build a [`BuiltUnit`] that allocates a local buffer - what a `LocalBuf` returns from its build.
+/// `request` reads the buffer from the unit's inputs on the synth's first block, just before the
+/// unit runs, and the synth appends its storage to its block then, as scsynth's `LocalBuf_Ctor`
+/// `RTAlloc`s it, unless an earlier `LocalBuf` holds that buffer.
+pub fn unit_spec_local_buf<T: Unit>(state: T, request: LocalBufRequestFn) -> BuiltUnit {
     BuiltUnit {
-        local_buf: Some(shape),
+        local_buf: Some(request),
         ..unit_spec(state)
     }
 }

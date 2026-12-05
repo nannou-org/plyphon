@@ -291,6 +291,14 @@ fn vosc_crossfades_between_wavetables() {
         m2 > 8.0 * mid,
         "the octave enters at the crossfade (600={m2})"
     );
+
+    // A number past the local buffers, or the last world buffer's (`localBufNum` -1 fails the
+    // unsigned compare), reads buffers 0 and 1, `VOscGetBuf`'s `bufs[0]` and `bufs[1]`
+    // (OscUGens.cpp:1748-1756), so it crossfades as bufpos 0.5 does.
+    for bufpos in [1e6 + 0.5, 1023.5] {
+        let past = vec![vosc("VOsc", bufpos, &[300.0])];
+        assert_eq!(render_bank(past, 0, &banks, SR as usize / 4), mixed);
+    }
 }
 
 #[test]

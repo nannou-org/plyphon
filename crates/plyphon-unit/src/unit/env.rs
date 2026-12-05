@@ -567,6 +567,17 @@ pub(crate) fn cvtt(x: impl Into<f64>) -> i32 {
     }
 }
 
+/// C's `(uint32)x` as x86-64 computes it: `cvttss2si` to 64 bits, keeping the low 32. A number
+/// outside `uint32` is undefined behaviour in scsynth; plyphon follows x86, which reads NaN and
+/// numbers past `i64` as 0 and `2^32 + 512` as 512.
+pub(crate) fn uint32(x: f32) -> u32 {
+    if x >= 9_223_372_036_854_775_808.0 {
+        0
+    } else {
+        x as i64 as u32
+    }
+}
+
 /// scsynth's `sc_powi`: `x` to the power `n` by repeated squaring.
 fn sc_powi(mut x: f64, mut n: u32) -> f64 {
     let mut z = 1.0;

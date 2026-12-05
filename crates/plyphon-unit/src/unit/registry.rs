@@ -127,8 +127,8 @@ use crate::unit::out::{OffsetOutCtor, OutCtor, ReplaceOutCtor, XOutCtor};
 #[cfg(feature = "fft")]
 use crate::unit::pack_fft::PackFftCtor;
 use crate::unit::pan::{
-    Balance2Ctor, BiPanB2Ctor, DecodeB2Ctor, LinPan2Ctor, LinXFade2Ctor, Pan2Ctor, Pan4Ctor,
-    PanAzCtor, PanB2Ctor, PanBCtor, Rotate2Ctor, XFade2Ctor,
+    BiPanB2Ctor, DecodeB2Ctor, LinXFade2Ctor, Pan4Ctor, PanAzCtor, PanB2Ctor, PanBCtor,
+    Rotate2Ctor, StereoKind, StereoPanCtor,
 };
 #[cfg(feature = "fft")]
 use crate::unit::part_conv::PartConvCtor;
@@ -166,7 +166,7 @@ use crate::unit::rand::{
 };
 use crate::unit::rate_conv::{A2KCtor, DcCtor, K2ACtor, T2ACtor, T2KCtor};
 use crate::unit::record_buf::RecordBufCtor;
-use crate::unit::resonant::{BPFCtor, BRFCtor, RHPFCtor, RLPFCtor, ResonzCtor, RingzCtor};
+use crate::unit::resonant::{ResonantCtor, ResonantKind};
 use crate::unit::running_sum::RunningSumCtor;
 use crate::unit::scope_out::ScopeOutCtor;
 use crate::unit::section::{FOSCtor, SOSCtor};
@@ -225,9 +225,8 @@ pub struct BuildContext<'a> {
     pub control: &'a RateInfo,
     /// scsynth's `mSpecialIndex` (e.g. which binary/unary operator).
     pub special_index: i16,
-    /// How many graph-local buffers earlier units of this def have declared - the next `LocalBuf`'s
-    /// declaration index (scsynth's running `parent->localBufNum`). The compile loop advances it per
-    /// built unit that declares one; every other unit ignores it.
+    /// How many `LocalBuf`s come before this unit in the def: a `LocalBuf`'s place, which marks the
+    /// local buffer it allocates. Every other unit ignores it.
     pub local_bufs_so_far: usize,
 }
 
@@ -313,12 +312,12 @@ impl UnitRegistry {
         registry.register("TwoZero", Box::new(TwoZeroCtor));
         registry.register("Decay", Box::new(DecayCtor));
         registry.register("Decay2", Box::new(Decay2Ctor));
-        registry.register("RLPF", Box::new(RLPFCtor));
-        registry.register("RHPF", Box::new(RHPFCtor));
-        registry.register("BPF", Box::new(BPFCtor));
-        registry.register("BRF", Box::new(BRFCtor));
-        registry.register("Resonz", Box::new(ResonzCtor));
-        registry.register("Ringz", Box::new(RingzCtor));
+        registry.register("RLPF", Box::new(ResonantCtor(ResonantKind::Rlpf)));
+        registry.register("RHPF", Box::new(ResonantCtor(ResonantKind::Rhpf)));
+        registry.register("BPF", Box::new(ResonantCtor(ResonantKind::Bpf)));
+        registry.register("BRF", Box::new(ResonantCtor(ResonantKind::Brf)));
+        registry.register("Resonz", Box::new(ResonantCtor(ResonantKind::Resonz)));
+        registry.register("Ringz", Box::new(ResonantCtor(ResonantKind::Ringz)));
         registry.register("Formlet", Box::new(FormletCtor));
         registry.register("MidEQ", Box::new(MidEQCtor));
         registry.register("MoogFF", Box::new(MoogFFCtor));
@@ -576,10 +575,10 @@ impl UnitRegistry {
         registry.register("GrainBuf", Box::new(GrainBufCtor));
         registry.register("TGrains", Box::new(TGrainsCtor));
         registry.register("Warp1", Box::new(Warp1Ctor));
-        registry.register("Pan2", Box::new(Pan2Ctor));
-        registry.register("LinPan2", Box::new(LinPan2Ctor));
-        registry.register("Balance2", Box::new(Balance2Ctor));
-        registry.register("XFade2", Box::new(XFade2Ctor));
+        registry.register("Pan2", Box::new(StereoPanCtor(StereoKind::Pan2)));
+        registry.register("LinPan2", Box::new(StereoPanCtor(StereoKind::LinPan2)));
+        registry.register("Balance2", Box::new(StereoPanCtor(StereoKind::Balance2)));
+        registry.register("XFade2", Box::new(StereoPanCtor(StereoKind::XFade2)));
         registry.register("LinXFade2", Box::new(LinXFade2Ctor));
         registry.register("Rotate2", Box::new(Rotate2Ctor));
         // Multichannel / ambisonic panners.

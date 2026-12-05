@@ -2,8 +2,8 @@
 //! coef*LocalIn`, fed back via `LocalOut`, decays by `coef` each block once the injection stops.
 
 use plyphon::{
-    AddAction, BuildError, InputRef, Options, Param, ROOT_GROUP_ID, Rate, RateInfo, SynthDef,
-    UnitRegistry, UnitSpec, World, engine,
+    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec,
+    World, engine,
 };
 
 const SR: f64 = 48_000.0;
@@ -31,12 +31,12 @@ fn feedback_comb_decays_by_coef() {
     // Unit order matters: LocalIn is calc-ordered *before* LocalOut, so it reads last block's write
     // (the one-block delay). sum = DC(In.kr(bus 0)) + COEF*LocalIn; Out and LocalOut both take sum.
     let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(SynthDef {
+    let def = SynthDef {
         name: "comb".to_string(),
         params: vec![],
         units: vec![
             // 0: LocalIn.ar(1) - last block's fed-back sum.
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
+            UnitSpec::new("LocalIn", Rate::Audio, vec![InputRef::Constant(0.0)], 1),
             // 1: MulAdd.ar(LocalIn, COEF, 0) - scale the feedback.
             UnitSpec::new(
                 "MulAdd",
@@ -85,7 +85,8 @@ fn feedback_comb_decays_by_coef() {
                 0,
             ),
         ],
-    });
+    };
+    controller.add_synthdef_header(def, locals(1, 0, None));
     controller.set_control_bus(0, 1.0).unwrap(); // inject 1.0
     controller
         .synth_new("comb", ROOT_GROUP_ID, AddAction::Tail)
@@ -109,106 +110,119 @@ fn feedback_comb_decays_by_coef() {
     }
 }
 
-/// Compile `def` with the built-in registry, returning the result so a test can assert the error.
-fn try_compile(def: &SynthDef) -> Result<(), BuildError> {
-    let rate = RateInfo::new(SR, BLOCK);
-    def.compile(
-        &UnitRegistry::with_builtins(),
-        &rate,
-        &rate,
-        64,
-        32,
-        None,
-        1,
-    )
-    .map(|_| ())
+/// A header with `audio` and `control` local bus channels and the given `reblock`.
+fn locals(audio: usize, control: usize, reblock: Option<usize>) -> SynthDefHeader {
+    SynthDefHeader {
+        reblock,
+        num_local_audio_bus_channels: audio,
+        num_local_control_bus_channels: control,
+        ..Default::default()
+    }
 }
 
-/// `LocalIn.ar(1) -> Out.ar(0)` plus `LocalOut.ar` writing `DC.ar(1)` on `local_out` channels, or
-/// no `LocalIn` at all (the synth then plays `DC.ar(0.25)` so its output shows it runs).
-fn local_width_def(local_in: bool, local_out: usize) -> SynthDef {
-    let dc = |v: f32| UnitSpec::new("DC", Rate::Audio, vec![InputRef::Constant(v)], 1);
-    let out = |unit: u32| {
+/// A constant input.
+fn c(v: f32) -> InputRef {
+    InputRef::Constant(v)
+}
+
+/// Output `output` of unit `unit`.
+fn u(unit: u32, output: u32) -> InputRef {
+    InputRef::Unit { unit, output }
+}
+
+/// Start `units` with `header` after `idle` blocks; render three blocks of `outs` channels.
+fn render_local(
+    units: Vec<UnitSpec>,
+    header: SynthDefHeader,
+    idle: usize,
+    outs: usize,
+) -> Vec<f32> {
+    let (mut controller, _nrt, mut world) = engine(Options {
+        output_channels: outs,
+        ..opts()
+    });
+    let name = "local".to_string();
+    controller.add_synthdef_header(
+        SynthDef {
+            name,
+            params: vec![],
+            units,
+        },
+        header,
+    );
+    world.fill(&mut vec![0.0; BLOCK * idle], 1);
+    controller
+        .synth_new("local", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let mut buf = vec![0.0; BLOCK * 3 * outs];
+    world.fill(&mut buf, outs);
+    buf
+}
+
+#[test]
+fn local_in_reads_what_local_out_wrote_this_tick_or_the_last() {
+    // As compiled scsynth (IOUGens.cpp:2226-2266): `LocalIn.ar(1, 0.5)` before `LocalOut.ar` of a
+    // phasor counting from the synth's start reads the previous tick's write, the first sample of
+    // each tick over three blocks. Its stamps start at -1, so a synth started in the server's first
+    // block reads the silent bus in its first tick, and one started later its default.
+    for bs in [64, 16] {
+        for idle in [0, 2] {
+            let units = vec![
+                UnitSpec::new("LocalIn", Rate::Audio, vec![c(0.5)], 1),
+                UnitSpec::new(
+                    "Phasor",
+                    Rate::Audio,
+                    vec![c(0.0), c(1.0), c(0.0), c(1e9), c(0.0)],
+                    1,
+                ),
+                UnitSpec::new("LocalOut", Rate::Audio, vec![u(1, 0)], 0),
+                UnitSpec::new("Out", Rate::Audio, vec![c(0.0), u(0, 0)], 0),
+            ];
+            let reblock = (bs < BLOCK).then_some(bs);
+            let out = render_local(units, locals(1, 0, reblock), idle, 1);
+            let firsts: Vec<f32> = out.iter().step_by(bs).copied().collect();
+            let expected = (0..3 * BLOCK / bs).map(|t| match t {
+                0 if idle == 0 => 0.0,
+                0 => 0.5,
+                t => ((t - 1) * bs) as f32,
+            });
+            assert_eq!(
+                firsts,
+                expected.collect::<Vec<_>>(),
+                "block {bs}, idle {idle}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_buses_sum_writers_and_skip_units_wider_than_them() {
+    // As compiled scsynth: two `LocalOut.ar(1)` sum before `LocalIn.ar(2, [0.5, 0.25])` reads them
+    // in the same tick, a 3-channel `LocalOut` writes nothing and a 3-channel `LocalIn` outputs
+    // zeros on a 2-channel bus; likewise on a 1-channel control bus.
+    let units = vec![
+        UnitSpec::new("DC", Rate::Audio, vec![c(1.0)], 1),
+        UnitSpec::new("LocalOut", Rate::Audio, vec![u(0, 0)], 0),
+        UnitSpec::new("LocalOut", Rate::Audio, vec![u(0, 0)], 0),
+        UnitSpec::new("LocalOut", Rate::Audio, vec![u(0, 0); 3], 0),
+        UnitSpec::new("LocalIn", Rate::Audio, vec![c(0.5), c(0.25)], 2),
+        UnitSpec::new("LocalIn", Rate::Audio, vec![c(0.5); 3], 3),
+        UnitSpec::new("LocalOut", Rate::Control, vec![c(0.25)], 0),
+        UnitSpec::new("LocalOut", Rate::Control, vec![c(0.125)], 0),
+        UnitSpec::new("LocalIn", Rate::Control, vec![c(0.5)], 1),
+        UnitSpec::new("LocalIn", Rate::Control, vec![c(0.5); 2], 2),
+        UnitSpec::new("K2A", Rate::Audio, vec![u(8, 0)], 1),
+        UnitSpec::new("K2A", Rate::Audio, vec![u(9, 0)], 1),
         UnitSpec::new(
             "Out",
             Rate::Audio,
-            vec![InputRef::Constant(0.0), InputRef::Unit { unit, output: 0 }],
+            vec![c(0.0), u(4, 0), u(4, 1), u(5, 0), u(10, 0), u(11, 0)],
             0,
-        )
-    };
-    let write = UnitSpec::new(
-        "LocalOut",
-        Rate::Audio,
-        vec![InputRef::Unit { unit: 0, output: 0 }; local_out],
-        0,
-    );
-    let units = if local_in {
-        vec![
-            dc(1.0),
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
-            out(1),
-            write,
-        ]
-    } else {
-        vec![dc(1.0), dc(0.25), out(1), write]
-    };
-    SynthDef {
-        name: "local-width".to_string(),
-        params: vec![],
-        units,
-    }
-}
-
-/// Start `def` and return the first sample of each of `blocks` blocks.
-fn render_blocks(def: SynthDef, blocks: usize) -> Vec<f32> {
-    let (mut controller, _nrt, mut world) = engine(opts());
-    let name = def.name.clone();
-    controller.add_synthdef(def);
-    controller
-        .synth_new(&name, ROOT_GROUP_ID, AddAction::Tail)
-        .unwrap();
-    (0..blocks).map(|_| one(&mut world)).collect()
-}
-
-#[test]
-fn local_out_of_the_bus_width_feeds_back() {
-    // The control: a `LocalOut` as wide as the `LocalIn` feeds `1` back from the second block.
-    assert_eq!(render_blocks(local_width_def(true, 1), 3), [0.0, 1.0, 1.0]);
-}
-
-#[test]
-fn local_out_of_another_width_writes_nothing() {
-    // scsynth's `LocalOut_next_a` returns when `numChannels != localIn->mNumOutputs`: the synth
-    // still plays, and the `LocalIn` never sees a write.
-    for width in [2, 3] {
-        assert_eq!(
-            render_blocks(local_width_def(true, width), 3),
-            [0.0, 0.0, 0.0],
-            "a {width}-channel LocalOut into a 1-channel LocalIn"
-        );
-    }
-}
-
-#[test]
-fn local_out_without_local_in_writes_nothing() {
-    // scsynth's `LocalOut_next_a` returns when the synth has no `LocalIn`; the rest still plays.
-    assert_eq!(
-        render_blocks(local_width_def(false, 1), 3),
-        [0.25, 0.25, 0.25]
-    );
-}
-
-#[test]
-fn multiple_local_in_rejected() {
-    let def = SynthDef {
-        name: "bad".to_string(),
-        params: vec![],
-        units: vec![
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
-        ],
-    };
-    assert_eq!(try_compile(&def), Err(BuildError::MultipleLocalBuses));
+        ),
+    ];
+    // The second block, past `K2A`'s ramp from the constructor's value.
+    let out = render_local(units, locals(2, 1, None), 1, 5);
+    assert_eq!(out[5 * BLOCK..][..5], [2.0, 0.25, 0.0, 0.375, 0.0]);
 }
 
 #[test]
@@ -337,7 +351,8 @@ fn in_feedback_reads_last_block_unless_it_read_it_then() {
     // last written two blocks ago reads as silence.
     for reblock in [None, Some(16)] {
         let (mut controller, _nrt, mut world) = private_bus_engine();
-        controller.add_synthdef_rate(reader_def("read", "InFeedback", 1.0), reblock, 1);
+        controller
+            .add_synthdef_header(reader_def("read", "InFeedback", 1.0), locals(0, 0, reblock));
         controller.add_synthdef(writer_def("write", 0.8, 1.0));
         let [r, w] = ["read", "write"].map(|def| {
             controller
@@ -396,7 +411,7 @@ fn control_rate_in_feedback_reads_each_ticks_first_sample() {
     read.units.insert(1, held);
     read.units[2].inputs[1] = InputRef::Unit { unit: 1, output: 0 };
     c.add_synthdef(write);
-    c.add_synthdef_rate(read, Some(16), 1);
+    c.add_synthdef_header(read, locals(0, 0, Some(16)));
     for def in ["write", "read"] {
         c.synth_new(def, ROOT_GROUP_ID, AddAction::Tail).unwrap();
     }

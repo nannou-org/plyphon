@@ -10,6 +10,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::env::{cvtt, uint32};
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{self, BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::buffer::SpectrumCoord;
@@ -35,39 +36,37 @@ impl FftTrigger {
 
 impl Unit for FftTrigger {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // scsynth's `FFTTrigger_Ctor` (`FFT_UGens.cpp:335`). The buffer number is `(uint32)IN0(0)`.
+        // scsynth's `FFTTrigger_Ctor` (`FFT_UGens.cpp:338`). The buffer number is `(uint32)IN0(0)`.
         // A graph-local number past the synth's local buffers falls back to world buffer 0, which
-        // then also becomes the number the unit outputs. scsynth's bound is `localBufNum <=
-        // localMaxBufNum`, so the number one past the last local buffer indexes past its array
-        // (undefined behaviour); plyphon keeps that number and finds no buffer behind it.
+        // then also becomes the number the unit outputs. So does a negative number: its
+        // `localBufNum` is negative, but `mNumLocalSndBufs` is a `uint32`, so the compare is
+        // unsigned and fails (`FFT_UGens.cpp:355`).
         let input = ctx.ins.control(Self::BUFFER);
-        let mut bufnum = input as u32;
-        let capacity = unit::num_buffers(ctx.buffers);
-        if let Some(local) = (bufnum as usize).checked_sub(capacity)
-            && local > ctx.local_bufs.len()
-        {
-            bufnum = 0;
-        }
+        let bufnum =
+            unit::buffer_number(ctx.buffers, &ctx.local_bufs, uint32(input) as usize) as u32;
         let polar = ctx.ins.control(Self::POLAR) == 1.0;
         // The buffer's sample count (`buf->samples`); a buffer with no storage has none. The
         // constructor also sets the buffer's coordinate form from `polar`.
-        let samples = match unit::buffer_at_mut(ctx.buffers, &mut ctx.local_bufs, bufnum as usize) {
-            Some(mut buffer) => {
-                buffer.set_coord(if polar {
-                    SpectrumCoord::Polar
-                } else {
-                    SpectrumCoord::Complex
-                });
-                buffer.data().len()
-            }
-            None => 0,
-        };
+        let samples =
+            match unit::buffer_lookup_mut(ctx.buffers, &mut ctx.local_bufs, bufnum as usize) {
+                Some(mut buffer) => {
+                    buffer.set_coord(if polar {
+                        SpectrumCoord::Polar
+                    } else {
+                        SpectrumCoord::Complex
+                    });
+                    buffer.data().len()
+                }
+                None => 0,
+            };
         // `(int)(((float)m_fullbufsize * dataHopSize) / numSamples) - 1`, where `numSamples` is
-        // `FULLBUFLENGTH`, the graph's audio block size.
+        // `FULLBUFLENGTH`, the graph's audio block size. The `(int)` of NaN or an out-of-range
+        // number and the `- 1` from `INT_MIN` are undefined behaviour in scsynth; plyphon follows
+        // x86, whose `INT_MIN - 1` wraps to `INT_MAX` blocks between frames.
         let hop = ctx.ins.control(Self::HOP);
         let periods = (samples as f32 * hop) / ctx.audio.block_size as f32;
         self.bufnum = bufnum;
-        self.num_periods = (periods as i32).saturating_sub(1);
+        self.num_periods = cvtt(periods).wrapping_sub(1);
         self.periods_remain = self.num_periods;
         // The constructor outputs the raw input (`OUT0(0) = IN0(0)`) and runs no calc.
         *ctx.outs.control(0) = input;

@@ -9,8 +9,8 @@
 //! recurrence; an `envbufnum >= 0` reads a user buffer as the window instead.
 //!
 //! `Warp1` is the exception: a self-triggering granular time-stretcher with no trigger input. Each
-//! output channel runs its own independent grain cloud (a decorrelated read of the same buffer), so its
-//! per-channel grain banks live in [auxiliary memory](crate::unit::Aux) sized from the channel count,
+//! output channel runs its own grain cloud over its own channel of the buffer, so its per-channel
+//! grain banks live in [auxiliary memory](crate::unit::Aux) sized from the channel count,
 //! and its window sizes are randomised from the synth's random stream
 //! ([`ProcessCtx::rgen`](crate::unit::ProcessCtx::rgen)).
 
@@ -18,13 +18,14 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::LocalBufs;
-use crate::unit::io::{buffer_at, sample_channel};
+use crate::unit::env::{cvtt, uint32};
+use crate::unit::io::{buffer_at, buffer_lookup};
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{
     BuiltUnit, DemandAccess, DemandWorld, DoneAction, Inputs, Outputs, ProcessCtx, Unit,
     demand_next, unit_spec, unit_spec_aux,
 };
-use plyphon_dsp::buffer::BufferTable;
+use plyphon_dsp::buffer::{BufView, BufferTable};
 use plyphon_dsp::interp::{cubicinterp, lininterp};
 use plyphon_dsp::math;
 use plyphon_dsp::ops;
@@ -81,36 +82,39 @@ fn window_amp(
     }
 }
 
-/// Read mono buffer `buf` at fractional frame `phase` (wrapped into the buffer) with `interp` (`>= 4`
-/// cubic, `>= 2` linear, else none) - the grain buffer read.
-fn read_buffer(buf: &[f32], phase: f64, interp: i32) -> f32 {
-    let n = buf.len();
-    if n == 0 {
-        return 0.0;
-    }
-    let p = math::rem_euclid(phase, n as f64);
-    let i = (p as usize) % n;
-    let frac = (p - i as f64) as f32;
-    if interp >= 4 {
-        let i0 = (i + n - 1) % n;
-        let i2 = (i + 1) % n;
-        let i3 = (i + 2) % n;
-        cubicinterp(frac, buf[i0], buf[i], buf[i2], buf[i3])
-    } else if interp >= 2 {
-        lininterp(frac, buf[i], buf[(i + 1) % n])
+/// scsynth's `CALC_NEXT_GRAIN_AMP` (GrainUGens.cpp:446-451): advance the window state a sample and
+/// return its amplitude there.
+fn next_window_amp(
+    win_type: f32,
+    b1: f64,
+    y1: &mut f64,
+    y2: &mut f64,
+    win_pos: &mut f64,
+    win_inc: f64,
+    win: Option<&[f32]>,
+) -> f32 {
+    if win_type < 0.0 {
+        let y0 = b1 * *y1 - *y2;
+        *y2 = *y1;
+        *y1 = y0;
+        (y0 * y0) as f32
     } else {
-        buf[i]
+        *win_pos += win_inc;
+        sample_window(win, *win_pos)
     }
 }
 
 /// A grain's start channel and equal-power pan gains for `pan` across `num_out` output channels
-/// (scsynth's `CALC_GRAIN_PAN`). Its `cos`/`sin` of the float angle are C's double ones.
-fn grain_pan(pan: f32, num_out: usize) -> (usize, f32, f32) {
+/// (scsynth's `CALC_GRAIN_PAN`), scaled by `amp` (`TGrains`; 1 for the other units). The `cos`/`sin`
+/// of the float angle are C's double ones, and so is the product with `amp`.
+fn grain_pan(pan: f32, num_out: usize, amp: f32) -> (usize, f32, f32) {
     use core::f32::consts::FRAC_PI_2;
+    let amp = amp as f64;
     let gains = |angle: f32| {
+        let angle = angle as f64;
         (
-            math::cos(angle as f64) as f32,
-            math::sin(angle as f64) as f32,
+            (amp * math::cos(angle)) as f32,
+            (amp * math::sin(angle)) as f32,
         )
     };
     if num_out > 2 {
@@ -127,24 +131,38 @@ fn grain_pan(pan: f32, num_out: usize) -> (usize, f32, f32) {
         let (pan1, pan2) = gains((pan * 0.5 + 0.5).clamp(0.0, 1.0) * FRAC_PI_2);
         (0, pan1, pan2)
     } else {
-        (0, 1.0, 0.0)
+        (0, amp as f32, 0.0)
     }
 }
 
-/// The grain length in samples from a `dur` (seconds), floored to at least 4 (scsynth's minimum).
+/// A `TGrains` grain's length in samples, `sc_max(4., floor(dur * SAMPLERATE))` (DelayUGens.cpp:
+/// 5487-5489). The `(int)` of a NaN or out-of-range length is undefined behaviour in scsynth;
+/// plyphon takes x86's `INT_MIN`, which plays nothing.
 fn grain_counter(dur: f32, sample_rate: f64) -> i32 {
-    (math::floor(dur as f64 * sample_rate) as i32).max(4)
+    let len = math::floor(dur as f64 * sample_rate);
+    cvtt(if 4.0 > len { 4.0 } else { len })
+}
+
+/// A `GrainIn`, `GrainSin`, `GrainFM` or `GrainBuf` grain's length, `sc_max(4., dur * SAMPLERATE)`
+/// in double (GrainUGens.cpp:550-552), which seeds its window unrounded, and its counter. The
+/// `(int)` of a NaN or out-of-range length is undefined behaviour in scsynth; plyphon takes x86's
+/// `INT_MIN`, which plays nothing.
+fn grain_len(dur: f32, sample_rate: f64) -> (f64, i32) {
+    let len = dur as f64 * sample_rate;
+    let len = if 4.0 > len { 4.0 } else { len };
+    (len, cvtt(len))
 }
 
 /// Seed a grain's window state from its length and window type (`win_type` = `envbufnum`, `< 0` for the
-/// default `sin²` window). Returns `(b1, y1, y2, win_pos, win_inc)`.
-fn init_window(win_type: f32, counter: i32, win: Option<&[f32]>) -> (f64, f64, f64, f64, f64) {
+/// default `sin²` window), as `GET_GRAIN_INIT_AMP` (GrainUGens.cpp:409-420). Returns `(b1, y1, y2,
+/// win_pos, win_inc)`.
+fn init_window(win_type: f32, len: f64, win: Option<&[f32]>) -> (f64, f64, f64, f64, f64) {
     if win_type < 0.0 {
-        let w = core::f64::consts::PI / counter as f64;
+        let w = core::f64::consts::PI / len;
         (2.0 * math::cos(w), math::sin(w), 0.0, 0.0, 0.0)
     } else {
         let win_samples = win.map(<[f32]>::len).unwrap_or(0);
-        (0.0, 0.0, 0.0, 0.0, win_samples as f64 / counter as f64)
+        (0.0, 0.0, 0.0, 0.0, win_samples as f64 / len)
     }
 }
 
@@ -188,17 +206,30 @@ fn pan_out(
     }
 }
 
-/// The env (window) buffer for `envbufnum` (`< 0` -> the default window, `None`).
-fn env_buffer<'a>(
-    buffers: &'a BufferTable,
-    local: &'a LocalBufs<'_>,
-    envbufnum: f32,
-) -> Option<&'a [f32]> {
+/// The window buffer for `envbufnum` (`< 0` -> the default window, `None`): a world buffer, as
+/// scsynth's `GET_GRAIN_WIN_RELAXED` reads it each block (GrainUGens.cpp:220-229).
+fn env_buffer(buffers: &BufferTable, envbufnum: f32) -> Option<&[f32]> {
     if envbufnum >= 0.0 {
-        buffer_at(buffers, local, envbufnum as usize).map(|b| b.data())
+        buffers.get(envbufnum as usize).map(|b| b.data())
     } else {
         None
     }
+}
+
+/// Whether scsynth's `getGrainWin` (GrainUGens.cpp:231-249) starts a grain on window `envbufnum`: the
+/// default window or a world buffer with data, not a number past the world's buffers. A NaN window
+/// indexes with undefined behaviour in scsynth; plyphon starts no grain.
+fn grain_win(buffers: &BufferTable, envbufnum: f32) -> bool {
+    envbufnum < buffers.capacity() as f32
+        && (envbufnum < 0.0 || env_buffer(buffers, envbufnum).is_some())
+}
+
+/// A playing grain's window, or `None` at a window buffer without data, where
+/// `GET_GRAIN_AMP_PARAMS` (GrainUGens.cpp:454-467) breaks out of the active grains: neither that
+/// grain nor a later one plays or counts down for the block.
+fn active_window(buffers: &BufferTable, win_type: f32) -> Option<Option<&[f32]>> {
+    let win = env_buffer(buffers, win_type);
+    (win_type < 0.0 || win.is_some()).then_some(win)
 }
 
 /// `ctx`'s outputs and demand plan, and the world a demand pull reaches, borrowed apart. A spawn
@@ -339,18 +370,21 @@ impl GrainSin {
         table: &[f32],
         sample_rate: f64,
     ) {
-        if self.num_active as usize >= self.max_grains as usize {
+        if self.num_active as usize + 1 >= self.max_grains as usize {
             return; // too many grains
         }
         let num_out = self.num_channels as usize;
+        let win_type = demand_next(ins, demand, world, Self::ENVBUF, off + 1);
+        if !grain_win(world.buffers, win_type) {
+            return;
+        }
         let mut at = |i| demand_next(ins, demand, world, i, off + 1);
-        let win_type = at(Self::ENVBUF);
         let freq = at(Self::FREQ);
-        let counter = grain_counter(at(Self::DUR), sample_rate);
+        let (len, counter) = grain_len(at(Self::DUR), sample_rate);
         let pan = at(Self::PAN);
-        let win = env_buffer(world.buffers, world.local_bufs, win_type);
-        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
-        let (chan, pan1, pan2) = grain_pan(pan, num_out);
+        let win = env_buffer(world.buffers, win_type);
+        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, len, win);
+        let (chan, pan1, pan2) = grain_pan(pan, num_out, 1.0);
         let mut grain = GrainSinG {
             b1,
             y1,
@@ -390,7 +424,9 @@ impl Unit for GrainSin {
         // grains by swapping the last active grain into the vacated slot.
         let mut k = 0;
         while k < self.num_active as usize {
-            let win = env_buffer(world.buffers, world.local_bufs, self.grains[k].win_type);
+            let Some(win) = active_window(world.buffers, self.grains[k].win_type) else {
+                break;
+            };
             let finished = self.grains[k].render(outs, block, 0, table, win, num_out);
             if finished {
                 self.num_active -= 1;
@@ -558,20 +594,23 @@ impl GrainFM {
         table: &[f32],
         sample_rate: f64,
     ) {
-        if self.num_active as usize >= self.max_grains as usize {
+        if self.num_active as usize + 1 >= self.max_grains as usize {
             return;
         }
         let num_out = self.num_channels as usize;
+        let win_type = demand_next(ins, demand, world, Self::ENVBUF, off + 1);
+        if !grain_win(world.buffers, win_type) {
+            return;
+        }
         let mut at = |i| demand_next(ins, demand, world, i, off + 1);
-        let win_type = at(Self::ENVBUF);
-        let counter = grain_counter(at(Self::DUR), sample_rate);
+        let (len, counter) = grain_len(at(Self::DUR), sample_rate);
         let carfreq = at(Self::CARFREQ);
         let modfreq = at(Self::MODFREQ);
         let index = at(Self::INDEX);
         let pan = at(Self::PAN);
-        let win = env_buffer(world.buffers, world.local_bufs, win_type);
-        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
-        let (chan, pan1, pan2) = grain_pan(pan, num_out);
+        let win = env_buffer(world.buffers, win_type);
+        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, len, win);
+        let (chan, pan1, pan2) = grain_pan(pan, num_out, 1.0);
         let sample_dur = 1.0 / sample_rate;
         let mut grain = GrainFMG {
             b1,
@@ -613,7 +652,9 @@ impl Unit for GrainFM {
 
         let mut k = 0;
         while k < self.num_active as usize {
-            let win = env_buffer(world.buffers, world.local_bufs, self.grains[k].win_type);
+            let Some(win) = active_window(world.buffers, self.grains[k].win_type) else {
+                break;
+            };
             if self.grains[k].render(outs, block, 0, table, win, num_out, sample_dur) {
                 self.num_active -= 1;
                 self.grains[k] = self.grains[self.num_active as usize];
@@ -752,17 +793,20 @@ impl GrainIn {
         input: &[f32],
         sample_rate: f64,
     ) {
-        if self.num_active as usize >= self.max_grains as usize {
+        if self.num_active as usize + 1 >= self.max_grains as usize {
             return;
         }
         let num_out = self.num_channels as usize;
+        let win_type = demand_next(ins, demand, world, Self::ENVBUF, off + 1);
+        if !grain_win(world.buffers, win_type) {
+            return;
+        }
         let mut at = |i| demand_next(ins, demand, world, i, off + 1);
-        let win_type = at(Self::ENVBUF);
-        let counter = grain_counter(at(Self::DUR), sample_rate);
+        let (len, counter) = grain_len(at(Self::DUR), sample_rate);
         let pan = at(Self::PAN);
-        let win = env_buffer(world.buffers, world.local_bufs, win_type);
-        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
-        let (chan, pan1, pan2) = grain_pan(pan, num_out);
+        let win = env_buffer(world.buffers, win_type);
+        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, len, win);
+        let (chan, pan1, pan2) = grain_pan(pan, num_out, 1.0);
         let mut grain = GrainInG {
             b1,
             y1,
@@ -797,7 +841,9 @@ impl Unit for GrainIn {
 
         let mut k = 0;
         while k < self.num_active as usize {
-            let win = env_buffer(world.buffers, world.local_bufs, self.grains[k].win_type);
+            let Some(win) = active_window(world.buffers, self.grains[k].win_type) else {
+                break;
+            };
             if self.grains[k].render(outs, block, 0, win, num_out, input) {
                 self.num_active -= 1;
                 self.grains[k] = self.grains[self.num_active as usize];
@@ -854,19 +900,6 @@ impl UnitDef for GrainInCtor {
     }
 }
 
-/// The `(num_frames, sample_rate)` of the buffer at `bufnum`, or `(0, sample_rate)` if absent.
-fn buffer_info(
-    buffers: &BufferTable,
-    local: &LocalBufs<'_>,
-    bufnum: i32,
-    sample_rate: f64,
-) -> (usize, f64) {
-    match buffer_at(buffers, local, bufnum.max(0) as usize) {
-        Some(b) if bufnum >= 0 => (b.num_frames(), b.sample_rate()),
-        _ => (0, sample_rate),
-    }
-}
-
 /// One grain of [`GrainBuf`]: a windowed buffer read.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -889,23 +922,24 @@ struct GrainBufG {
 }
 
 impl GrainBufG {
-    #[allow(clippy::too_many_arguments)]
+    /// Render this grain from output sample `off` to the end of the block (or of the grain) from
+    /// the mono `snd`, counting it down. Each sample keeps the phase `sc_gloop` wraps for its read
+    /// (`GRAIN_BUF_LOOP_BODY_*_MONO`, GrainUGens.cpp:957-1006).
     fn render(
         &mut self,
         outs: &mut Outputs<'_>,
         block: usize,
         off: usize,
-        buffers: &BufferTable,
-        local: &LocalBufs<'_>,
+        snd: &[f32],
         win: Option<&[f32]>,
         num_out: usize,
-    ) -> bool {
+    ) {
         let n = (block - off).min(self.counter.max(0) as usize);
         let chan = self.chan as usize;
         let (ch1, mut ch2) = pan_channels(outs, chan, num_out);
-        let snd = buffer_at(buffers, local, self.bufnum.max(0) as usize).map(|b| b.data());
         for j in off..off + n {
-            let sample = snd.map_or(0.0, |b| read_buffer(b, self.phase, self.interp));
+            self.phase = sc_gloop(self.phase, snd.len() as f64);
+            let sample = grain_read(snd, 1, self.phase, self.interp, 0);
             let amp = window_amp(
                 self.win_type,
                 self.b1,
@@ -919,7 +953,6 @@ impl GrainBufG {
             self.phase += self.rate;
             self.counter -= 1;
         }
-        self.counter <= 0
     }
 }
 
@@ -959,43 +992,53 @@ impl GrainBuf {
         off: usize,
         sample_rate: f64,
     ) {
-        if self.num_active as usize >= self.max_grains as usize {
+        if self.num_active as usize + 1 >= self.max_grains as usize {
             return;
         }
         let num_out = self.num_channels as usize;
         let win_type = demand_next(ins, demand, world, Self::ENVBUF, off + 1);
-        let bufnum = demand_next(ins, demand, world, Self::SNDBUF, off + 1) as i32;
-        // A negative number indexes before the local buffers in scsynth's `GRAIN_BUF` (undefined
-        // behaviour); plyphon reads buffer 0. On this exit and the non-finite phase one, scsynth
-        // keeps the slot's stale grain when its counter is positive; plyphon starts none.
-        let Some((buf_frames, buf_sr)) =
-            buffer_at(world.buffers, world.local_bufs, bufnum.max(0) as usize)
-                .filter(|b| b.num_channels() == 1)
-                .map(|b| (b.num_frames(), b.sample_rate()))
+        if !grain_win(world.buffers, win_type) {
+            return;
+        }
+        // The slot is taken before the buffer and the start are checked, so a rejected grain keeps
+        // the slot's earlier grain, with this bufnum and rate, while its counter is positive
+        // (GrainUGens.cpp:1135-1153). `(int32)` of a NaN or out-of-range bufnum is undefined
+        // behaviour in scsynth; plyphon takes x86's `INT_MIN` (buffer 0), here and for `interp`.
+        let slot = self.num_active as usize;
+        self.num_active += 1;
+        let bufnum = cvtt(demand_next(ins, demand, world, Self::SNDBUF, off + 1));
+        self.grains[slot].bufnum = bufnum;
+        let Some((buf_frames, buf_sr)) = Self::buffer(world.buffers, world.local_bufs, bufnum)
+            .map(|b| (b.num_frames(), b.sample_rate()))
         else {
+            self.cleanup(slot);
             return;
         };
         let mut at = |i| demand_next(ins, demand, world, i, off + 1);
-        let rate_in = at(Self::RATE);
-        let phase = at(Self::POS) as f64 * buf_frames as f64;
+        // `bufSampleRate`, `bufRateScale` and both products are floats (:1144-1149).
+        let buf_rate_scale = (buf_sr as f32 as f64 * (1.0 / sample_rate)) as f32;
+        let rate = (at(Self::RATE) * buf_rate_scale) as f64;
+        self.grains[slot].rate = rate;
+        let phase = (at(Self::POS) * buf_frames as f32) as f64;
         if !phase.is_finite() {
+            self.cleanup(slot);
             return;
         }
-        let counter = grain_counter(at(Self::DUR), sample_rate);
-        let interp = at(Self::INTERP) as i32;
+        let (len, counter) = grain_len(at(Self::DUR), sample_rate);
+        let interp = cvtt(at(Self::INTERP));
         let pan = at(Self::PAN);
         let (buffers, local) = (&*world.buffers, &*world.local_bufs);
-        let win = env_buffer(buffers, local, win_type);
-        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
-        let (chan, pan1, pan2) = grain_pan(pan, num_out);
-        let mut grain = GrainBufG {
+        let win = env_buffer(buffers, win_type);
+        let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, len, win);
+        let (chan, pan1, pan2) = grain_pan(pan, num_out, 1.0);
+        self.grains[slot] = GrainBufG {
             b1,
             y1,
             y2,
             win_pos,
             win_inc,
             phase,
-            rate: rate_in as f64 * buf_sr / sample_rate,
+            rate,
             counter,
             chan: chan as i32,
             bufnum,
@@ -1005,10 +1048,30 @@ impl GrainBuf {
             win_type,
             _pad: 0,
         };
-        if !grain.render(outs, block, off, buffers, local, win, num_out) {
-            self.grains[self.num_active as usize] = grain;
-            self.num_active += 1;
+        let snd = Self::buffer(buffers, local, bufnum).map_or(&[][..], |b| b.data());
+        self.grains[slot].render(outs, block, off, snd, win, num_out);
+        self.cleanup(slot);
+    }
+
+    /// The mono buffer `bufnum` names, as `GRAIN_BUF` (GrainUGens.cpp:178-200) finds it: its
+    /// unsigned compare sends a negative number past the local buffers, to buffer 0.
+    fn buffer<'a>(
+        buffers: &'a BufferTable,
+        local: &'a LocalBufs<'_>,
+        bufnum: i32,
+    ) -> Option<BufView<'a>> {
+        buffer_at(buffers, local, bufnum as u32 as usize).filter(|b| b.num_channels() == 1)
+    }
+
+    /// `GrainBuf_grain_cleanup` (GrainUGens.cpp:1062-1068): remove grain `k` if its counter has run
+    /// out, swapping the last active grain into its slot.
+    fn cleanup(&mut self, k: usize) -> bool {
+        if self.grains[k].counter > 0 {
+            return false;
         }
+        self.num_active -= 1;
+        self.grains[k] = self.grains[self.num_active as usize];
+        true
     }
 }
 
@@ -1023,14 +1086,22 @@ impl Unit for GrainBuf {
         let ins = ctx.ins;
         let (outs, demand, mut world) = demand_parts(ctx);
 
+        // A grain on a missing or non-mono buffer only counts down (GrainUGens.cpp:1081-1085). A
+        // grain is removed on the block after it ends: the cleanup reads its counter before
+        // `SAVE_GRAIN_AMP_PARAMS` counts it down (:1108-1114).
         let mut k = 0;
         while k < self.num_active as usize {
             let (buffers, local) = (&*world.buffers, &*world.local_bufs);
-            let win = env_buffer(buffers, local, self.grains[k].win_type);
-            if self.grains[k].render(outs, block, 0, buffers, local, win, num_out) {
-                self.num_active -= 1;
-                self.grains[k] = self.grains[self.num_active as usize];
-            } else {
+            let Some(snd) = Self::buffer(buffers, local, self.grains[k].bufnum) else {
+                self.grains[k].counter -= block as i32;
+                k += !self.cleanup(k) as usize;
+                continue;
+            };
+            let Some(win) = active_window(buffers, self.grains[k].win_type) else {
+                break;
+            };
+            if !self.cleanup(k) {
+                self.grains[k].render(outs, block, 0, snd.data(), win, num_out);
                 k += 1;
             }
         }
@@ -1092,23 +1163,31 @@ struct TGrainG {
 }
 
 impl TGrainG {
+    /// Render this grain from output sample `off` to the end of the block (or of the grain) from
+    /// the mono `snd`, counting it down; `true` once it has ended. Each sample keeps the phase
+    /// `sc_gloop` wraps for its read (`GRAIN_LOOP_BODY_*`, DelayUGens.cpp:5327-5392).
     fn render(
         &mut self,
         outs: &mut Outputs<'_>,
         block: usize,
         off: usize,
-        buffers: &BufferTable,
-        local: &LocalBufs<'_>,
+        snd: &[f32],
         num_out: usize,
     ) -> bool {
         let n = (block - off).min(self.counter.max(0) as usize);
         let chan = self.chan as usize;
         let (ch1, mut ch2) = pan_channels(outs, chan, num_out);
-        let snd = buffer_at(buffers, local, self.bufnum.max(0) as usize).map(|b| b.data());
+        // `GRAIN_LOOP_BODY_1` adds `outval * pan2` to `out[chan2]` even on one output, where it is
+        // `out[0]` (:5388).
+        let twice = num_out == 1 && self.interp < 2;
         for j in off..off + n {
-            let sample = snd.map_or(0.0, |b| read_buffer(b, self.phase, self.interp));
-            let amp = default_window_amp(self.b1, &mut self.y1, &mut self.y2);
-            pan_out(ch1, &mut ch2, j, amp * sample, self.pan1, self.pan2);
+            self.phase = sc_gloop(self.phase, snd.len() as f64);
+            let sample = grain_read(snd, 1, self.phase, self.interp, 0);
+            let outval = default_window_amp(self.b1, &mut self.y1, &mut self.y2) * sample;
+            pan_out(ch1, &mut ch2, j, outval, self.pan1, self.pan2);
+            if twice {
+                ch1[j] += outval * self.pan2;
+            }
             self.phase += self.rate;
             self.counter -= 1;
         }
@@ -1140,33 +1219,54 @@ impl TGrains {
     const AMP: usize = 6;
     const INTERP: usize = 7;
 
+    /// The mono buffer `bufnum` names, as `GRAIN_BUF` (DelayUGens.cpp:5283-5301) finds it: world or
+    /// graph-local, with no fallback to buffer 0.
+    fn buffer<'a>(
+        buffers: &'a BufferTable,
+        local: &'a LocalBufs<'_>,
+        bufnum: u32,
+    ) -> Option<BufView<'a>> {
+        let buf = buffer_lookup(buffers, local, bufnum as usize)?;
+        (buf.num_channels() == 1).then_some(buf)
+    }
+
+    /// Start a grain at `off`, reading its inputs at that sample in scsynth's order. `false` when
+    /// `GRAIN_BUF` rejects the buffer.
     #[allow(clippy::too_many_arguments)]
     fn spawn(
         &mut self,
         ins: &Inputs<'_>,
+        demand: &mut DemandAccess<'_>,
+        world: &mut DemandWorld<'_, '_>,
         outs: &mut Outputs<'_>,
-        buffers: &BufferTable,
-        local: &LocalBufs<'_>,
         block: usize,
         off: usize,
         sample_rate: f64,
-    ) {
-        if self.num_active as usize >= MAX_GRAINS {
-            return;
-        }
+    ) -> bool {
         let num_out = self.num_channels as usize;
-        let counter = grain_counter(sample_channel(ins, Self::DUR, off), sample_rate);
-        let bufnum = sample_channel(ins, Self::BUFNUM, off) as i32;
-        let rate_in = sample_channel(ins, Self::RATE, off);
-        let center = sample_channel(ins, Self::CENTER, off);
-        let pan = sample_channel(ins, Self::PAN, off);
-        let amp = sample_channel(ins, Self::AMP, off);
-        let interp = sample_channel(ins, Self::INTERP, off) as i32;
-        let (_buf_frames, buf_sr) = buffer_info(buffers, local, bufnum, sample_rate);
-        let rate = rate_in as f64 * buf_sr / sample_rate;
+        // scsynth's `(uint32)` of a negative, NaN or out-of-range number is undefined behaviour;
+        // plyphon follows x86 (DelayUGens.cpp:5477), where 2^32 + 512 is buffer 512.
+        let bufnum = uint32(demand_next(ins, demand, world, Self::BUFNUM, off + 1));
+        let Some(buf_sr) =
+            Self::buffer(world.buffers, world.local_bufs, bufnum).map(|b| b.sample_rate())
+        else {
+            return false;
+        };
+        let mut at = |i| demand_next(ins, demand, world, i, off + 1);
+        let counter = grain_counter(at(Self::DUR), sample_rate);
+        let rate_in = at(Self::RATE);
+        let center = at(Self::CENTER);
+        let pan = at(Self::PAN);
+        let amp = at(Self::AMP);
+        // `(int)` of a NaN or out-of-range `interp` is undefined behaviour in scsynth; plyphon
+        // takes x86's `INT_MIN`, no interpolation (:5500).
+        let interp = cvtt(at(Self::INTERP));
+        // `bufSampleRate`, `bufRateScale` and `centerPhase` are floats (DelayUGens.cpp:5483-5495).
+        let buf_sr = buf_sr as f32;
+        let rate = (rate_in * (buf_sr as f64 * (1.0 / sample_rate)) as f32) as f64;
         // The grain is centred on `centerPos` seconds, so it starts half a grain before it.
-        let phase = center as f64 * buf_sr - 0.5 * counter as f64 * rate;
-        let (chan, cos, sin) = grain_pan(pan, num_out);
+        let phase = (center * buf_sr) as f64 - 0.5 * counter as f64 * rate;
+        let (chan, pan1, pan2) = grain_pan(pan, num_out, amp);
         let w = core::f64::consts::PI / counter as f64;
         let mut grain = TGrainG {
             phase,
@@ -1174,17 +1274,20 @@ impl TGrains {
             b1: 2.0 * math::cos(w),
             y1: math::sin(w),
             y2: 0.0,
-            pan1: amp * cos,
-            pan2: amp * sin,
+            pan1,
+            pan2,
             counter,
-            bufnum,
+            bufnum: bufnum as i32,
             chan: chan as i32,
             interp,
         };
-        if !grain.render(outs, block, off, buffers, local, num_out) {
+        let snd =
+            Self::buffer(world.buffers, world.local_bufs, bufnum).map_or(&[][..], |b| b.data());
+        if !grain.render(outs, block, off, snd, num_out) {
             self.grains[self.num_active as usize] = grain;
             self.num_active += 1;
         }
+        true
     }
 }
 
@@ -1202,17 +1305,14 @@ impl Unit for TGrains {
         }
         let sample_rate = ctx.own.sample_rate;
         let ins = ctx.ins;
+        let (outs, demand, mut world) = demand_parts(ctx);
 
+        // A grain whose buffer is no longer mono holds where it is (DelayUGens.cpp:5414-5417).
         let mut k = 0;
         while k < self.num_active as usize {
-            if self.grains[k].render(
-                &mut ctx.outs,
-                block,
-                0,
-                ctx.buffers,
-                &ctx.local_bufs,
-                num_out,
-            ) {
+            let bufnum = self.grains[k].bufnum as u32;
+            let buf = Self::buffer(world.buffers, world.local_bufs, bufnum);
+            if buf.is_some_and(|b| self.grains[k].render(outs, block, 0, b.data(), num_out)) {
                 self.num_active -= 1;
                 self.grains[k] = self.grains[self.num_active as usize];
             } else {
@@ -1220,29 +1320,27 @@ impl Unit for TGrains {
             }
         }
 
-        let trig_audio = self.trig_audio != 0;
-        let audio = if trig_audio {
+        // An audio-rate trigger is read per sample, any other once (`trigSamples`). At the cap the
+        // scan stops, and a rejected buffer's `continue` skips `prevtrig = trig` (:5475-5481).
+        let trig_k = [ins.control(Self::TRIG)];
+        let trigs = if self.trig_audio != 0 {
             ins.audio(Self::TRIG)
         } else {
-            &[]
+            &trig_k
         };
-        self.prev_trig = scan_triggers(
-            trig_audio,
-            self.prev_trig,
-            ins.control(Self::TRIG),
-            audio,
-            |off| {
-                self.spawn(
-                    &ins,
-                    &mut ctx.outs,
-                    ctx.buffers,
-                    &ctx.local_bufs,
-                    block,
-                    off,
-                    sample_rate,
-                );
-            },
-        );
+        let mut prev = self.prev_trig;
+        for (off, &trig) in trigs.iter().enumerate() {
+            if trig > 0.0 && prev <= 0.0 {
+                if self.num_active as usize + 1 >= MAX_GRAINS {
+                    break;
+                }
+                if !self.spawn(&ins, demand, &mut world, outs, block, off, sample_rate) {
+                    continue;
+                }
+            }
+            prev = trig;
+        }
+        self.prev_trig = prev;
         DoneAction::Nothing
     }
 }
@@ -1280,27 +1378,32 @@ struct WarpG {
     counter: i32,
     interp: i32,
     win_type: f32,
-    _pad: u32,
+    cur_amp: f32,
 }
 
 impl WarpG {
-    /// Render this grain from output sample `off`, accumulating into its channel's `out`; returns
-    /// `true` once the grain is finished. The window buffer is re-resolved from `win_type` each block
-    /// (scsynth's `GET_GRAIN_AMP_PARAMS`).
+    /// Render this grain into its output `out` from sample `off`, reading channel `chan` of the
+    /// `channels`-channel `snd`; returns `true` once the grain is finished. Its first sample takes
+    /// the amp the last block left (`curamp`, GrainUGens.cpp:454-475). `round` is the spawn block's
+    /// float `phase` (:1403-1404), the identity otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         out: &mut [f32],
-        block: usize,
         off: usize,
         snd: &[f32],
-        buffers: &BufferTable,
-        local: &LocalBufs<'_>,
+        channels: usize,
+        chan: usize,
+        win: Option<&[f32]>,
+        round: fn(f64) -> f64,
     ) -> bool {
-        let n = (block - off).min(self.counter.max(0) as usize);
-        let win = env_buffer(buffers, local, self.win_type);
-        for o in out.iter_mut().take(off + n).skip(off) {
-            let sample = read_buffer(snd, self.phase, self.interp);
-            let amp = window_amp(
+        let n = (out.len() - off).min(self.counter.max(0) as usize);
+        let frames = (snd.len() / channels) as f64;
+        let mut amp = self.cur_amp;
+        for o in &mut out[off..off + n] {
+            self.phase = round(sc_gloop(self.phase, frames));
+            *o += amp * grain_read(snd, channels, self.phase, self.interp, chan);
+            amp = next_window_amp(
                 self.win_type,
                 self.b1,
                 &mut self.y1,
@@ -1309,11 +1412,71 @@ impl WarpG {
                 self.win_inc,
                 win,
             );
-            *o += amp * sample;
-            self.phase += self.rate;
+            self.phase = round(self.phase + self.rate);
             self.counter -= 1;
         }
+        self.cur_amp = amp;
         self.counter <= 0
+    }
+}
+
+/// scsynth's `sc_gloop` (GrainUGens.cpp:162-176, DelayUGens.cpp:5311-5325): `x` wrapped into
+/// `[0, hi)`.
+fn sc_gloop(mut x: f64, hi: f64) -> f64 {
+    if x >= hi {
+        x -= hi;
+        if x < hi {
+            return x;
+        }
+    } else if x < 0.0 {
+        x += hi;
+        if x >= 0.0 {
+            return x;
+        }
+    } else {
+        return x;
+    }
+    x - hi * math::floor(x / hi)
+}
+
+/// `Warp1`'s read of channel `chan` of the `channels`-channel `snd` at the wrapped `phase`
+/// (`BUF_GRAIN_LOOP_BODY_4_N`/`_2_N`/`_1_N`, GrainUGens.cpp:1249-1294). Without interpolation it
+/// reads `bufData[iphase + n]`, a sample past the frame's first. On one channel it is also the
+/// mono read of `GrainBuf` and `TGrains`, whose loop bodies index the same way. An index outside
+/// the buffer (a phase that is not finite or that `sc_gloop` rounds up to the frame count, or a
+/// cubic read of fewer than three frames) is undefined behaviour in scsynth; plyphon reads 0 there.
+fn grain_read(snd: &[f32], channels: usize, phase: f64, interp: i32, chan: usize) -> f32 {
+    let (ch, samples) = (channels as isize, snd.len() as isize);
+    let guard = samples / ch - 2;
+    let iphase = cvtt(phase) as isize;
+    let at = |i: isize| {
+        usize::try_from(i + chan as isize)
+            .ok()
+            .and_then(|i| snd.get(i))
+            .map_or(0.0, |&s| s)
+    };
+    let frac = (phase - iphase as f64) as f32;
+    let i1 = iphase * ch;
+    if interp >= 4 {
+        let (mut i0, mut i2, mut i3) = (i1 - ch, i1 + ch, i1 + 2 * ch);
+        if iphase == 0 {
+            i0 += samples;
+        } else if iphase == guard {
+            i3 -= samples;
+        } else if iphase > guard {
+            i2 -= samples;
+            i3 -= samples;
+        }
+        cubicinterp(frac, at(i0), at(i1), at(i2), at(i3))
+    } else if interp >= 2 {
+        let i2 = if iphase > guard {
+            i1 + ch - samples
+        } else {
+            i1 + ch
+        };
+        lininterp(frac, at(i1), at(i2))
+    } else {
+        at(iphase)
     }
 }
 
@@ -1323,11 +1486,11 @@ fn warp_snd<'a>(world: &'a DemandWorld<'_, '_>, bufnum: usize) -> &'a [f32] {
 }
 
 /// `Warp1.ar(numChannels, bufnum, pointer, freqScale, windowSize, envbufnum, overlaps, windowRandRatio,
-/// interp)`: a granular time-stretcher/pitch-shifter. It reads mono `bufnum` from normalised position
+/// interp)`: a granular time-stretcher/pitch-shifter. It reads `bufnum` from normalised position
 /// `pointer` in overlapping windowed grains at pitch `freqScale`, self-triggering every
-/// `windowSize/overlaps` seconds (no trigger input). Each output channel runs an independent grain
-/// cloud - the same buffer read with independently randomised (`windowRandRatio`) window sizes - so the
-/// channels decorrelate into a spread.
+/// `windowSize/overlaps` seconds (no trigger input). Output channel `n` runs its own grain cloud over
+/// channel `n` of the buffer, with independently randomised (`windowRandRatio`) window sizes; a
+/// buffer with fewer channels than outputs silences the unit.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Warp1 {
@@ -1350,8 +1513,11 @@ impl Warp1 {
 }
 
 impl Unit for Warp1 {
-    fn init(&mut self, _ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // The constructor runs no calc; the output starts at zero.
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        // The constructor runs no calc; the output starts at zero. A spawn can half-set a slot no
+        // grain has used, whose fields are indeterminate in scsynth (undefined behaviour); plyphon
+        // zeroes the grain banks.
+        ctx.aux.cast_mut::<WarpG>().fill(WarpG::zeroed());
         DoneAction::Nothing
     }
 
@@ -1365,14 +1531,21 @@ impl Unit for Warp1 {
         let sample_dur = ctx.own.sample_dur;
         let ins = ctx.ins;
 
-        // The sound buffer is resolved once from `bufnum` (scsynth reads it per block, not per grain).
-        let bufnum = ins.control(Self::BUFNUM) as i32;
-        let (buf_frames, buf_sr) =
-            match buffer_at(ctx.buffers, &ctx.local_bufs, bufnum.max(0) as usize) {
-                Some(b) if bufnum >= 0 => (b.num_frames(), b.sample_rate()),
-                _ => return DoneAction::Nothing,
-            };
-        let buf_rate_scale = buf_sr * sample_dur;
+        // `GET_BUF` reads a negative number as 0, and `SETUP_OUT` and `CHECK_BUF` stop at a buffer
+        // with fewer channels than outputs or without data, done (GrainUGens.cpp:1332-1334). The
+        // `(int)` of a NaN or out-of-range number is undefined behaviour in scsynth; plyphon takes
+        // x86's `INT_MIN` (buffer 0).
+        let fbufnum = ins.control(Self::BUFNUM);
+        let bufnum = cvtt(if fbufnum < 0.0 { 0.0 } else { fbufnum }) as u32 as usize;
+        let Some((channels, frames, buf_sr)) = buffer_at(ctx.buffers, &ctx.local_bufs, bufnum)
+            .filter(|b| b.num_channels() >= num_out)
+            .map(|b| (b.num_channels(), b.num_frames(), b.sample_rate()))
+        else {
+            ctx.done.mark_done();
+            return DoneAction::Nothing;
+        };
+        // `bufSampleRate` and `bufRateScale` are floats (:1386-1387).
+        let buf_rate_scale = (buf_sr as f32 as f64 * sample_dur) as f32;
 
         let grains = ctx.aux.cast_mut::<WarpG>();
         let demand = &mut ctx.demand;
@@ -1392,9 +1565,11 @@ impl Unit for Warp1 {
             // Render the grains already active on this channel.
             let mut i = 0;
             while i < self.num_active[n] as usize {
-                let snd = warp_snd(&world, bufnum as usize);
-                let (buffers, local) = (&*world.buffers, &*world.local_bufs);
-                if bank[i].render(ctx.outs.audio(n), block, 0, snd, buffers, local) {
+                let Some(win) = active_window(world.buffers, bank[i].win_type) else {
+                    break;
+                };
+                let snd = warp_snd(&world, bufnum);
+                if bank[i].render(ctx.outs.audio(n), 0, snd, channels, n, win, |p| p) {
                     self.num_active[n] -= 1;
                     bank[i] = bank[self.num_active[n] as usize];
                 } else {
@@ -1402,53 +1577,61 @@ impl Unit for Warp1 {
                 }
             }
 
-            // Scan the block for self-triggered spawns, reading the inputs in scsynth's order.
+            // Scan the block for self-triggered spawns, reading the inputs in scsynth's order. The
+            // `(int)` casts of NaN or out-of-range floats, and `--nextGrain` past `INT_MIN`, are
+            // undefined behaviour in scsynth; plyphon takes x86's `INT_MIN` and wraps.
             let mut next_grain = self.next_grain[n];
             for smp in 0..block {
-                next_grain -= 1;
+                next_grain = next_grain.wrapping_sub(1);
                 if next_grain != 0 {
                     continue;
                 }
                 if self.num_active[n] as usize + 1 >= MAX_GRAINS {
                     break;
                 }
+                let slot = base + self.num_active[n] as usize;
+                self.num_active[n] += 1;
                 let overlaps = demand_next(&ins, demand, &mut world, Self::OVERLAPS, smp + 1);
                 let size = demand_next(&ins, demand, &mut world, Self::WINDOW_SIZE, smp + 1);
-                let raw = size as f64 * sample_rate;
+                // `counter` is a float (:1394-1396).
+                let raw = (size as f64 * sample_rate) as f32 as f64;
                 // C++ leaves the order of `frand2() * GRAIN_IN_AT(6)` open; plyphon draws first.
                 let draw = world.rgen.next_bipolar() as f64;
                 let win_rand = demand_next(&ins, demand, &mut world, Self::WINDOW_RAND, smp + 1);
-                let win_randamt = draw * win_rand as f64;
-                let counter = math::floor(raw + raw * win_randamt).max(4.0) as i32;
-                next_grain = (counter as f32 / overlaps) as i32;
+                let len = math::floor(raw + raw * (draw * win_rand as f64));
+                let len = (if 4.0 > len { 4.0 } else { len }) as f32;
+                next_grain = cvtt(len / overlaps);
 
                 let mut at = |i| demand_next(&ins, demand, &mut world, i, smp + 1);
-                let rate = at(Self::FREQ_SCALE) as f64 * buf_rate_scale;
-                let phase = at(Self::POINTER) as f64 * buf_frames as f64;
-                let interp = at(Self::INTERP) as i32;
-                let win_type = at(Self::ENVBUF);
-                let win = env_buffer(world.buffers, world.local_bufs, win_type);
-                let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
-                let idx = base + self.num_active[n] as usize;
-                grains[idx] = WarpG {
-                    phase,
-                    rate,
-                    win_pos,
-                    win_inc,
-                    b1,
-                    y1,
-                    y2,
-                    counter,
-                    interp,
-                    win_type,
-                    _pad: 0,
+                let rate = at(Self::FREQ_SCALE) * buf_rate_scale;
+                let phase = at(Self::POINTER) * frames as f32;
+                let grain = &mut grains[slot];
+                grain.counter = cvtt(len);
+                grain.rate = rate as f64;
+                grain.interp = cvtt(at(Self::INTERP));
+                grain.win_type = cvtt(at(Self::ENVBUF)) as f32;
+                // A window past the world's buffers stops the scan, and one without data leaves the
+                // grain half set, with the slot's earlier phase and window state (:1409-1415).
+                // Reading the window past the world's buffers is undefined behaviour in scsynth;
+                // plyphon finds no data there, which stops the active grains at it.
+                if grain.win_type >= world.buffers.capacity() as f32 {
+                    break;
+                }
+                let win = env_buffer(world.buffers, grain.win_type);
+                if grain.win_type >= 0.0 && win.is_none() {
+                    continue;
+                }
+                let (b1, y1, y2, win_pos, win_inc) = init_window(grain.win_type, len as f64, win);
+                (grain.b1, grain.y1, grain.y2) = (b1, y1, y2);
+                (grain.win_pos, grain.win_inc, grain.phase) = (win_pos, win_inc, phase as f64);
+                grain.cur_amp = match win {
+                    None => (y1 * y1) as f32,
+                    Some(w) => w.first().map_or(0.0, |&a| a),
                 };
-                self.num_active[n] += 1;
-                let snd = warp_snd(&world, bufnum as usize);
-                let (buffers, local) = (&*world.buffers, &*world.local_bufs);
-                if grains[idx].render(ctx.outs.audio(n), block, smp, snd, buffers, local) {
+                let snd = warp_snd(&world, bufnum);
+                let round = |p| p as f32 as f64;
+                if grain.render(ctx.outs.audio(n), smp, snd, channels, n, win, round) {
                     self.num_active[n] -= 1;
-                    grains[idx] = grains[base + self.num_active[n] as usize];
                 }
             }
             self.next_grain[n] = next_grain;

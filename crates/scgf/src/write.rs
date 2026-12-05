@@ -1,13 +1,13 @@
 //! Encoding a [`SynthDefFile`] back into SCgf bytes - version 2, or version 3 when a def carries
-//! reblock/resample settings.
+//! reblock/resample settings or local buffer/bus counts.
 
 use alloc::vec::Vec;
 
 use crate::{Error, Input, SynthDef, SynthDefFile, Ugen};
 
 /// Encode a file as SCgf. Writes version 2 for ordinary defs (byte-compatible with before); if any def
-/// has a non-default reblock/resample setting, writes version 3 (each def prefixed by its int32 size,
-/// the reblock/resample fields appended after the variants).
+/// has a non-default reblock/resample setting or local counts, writes version 3 (each def prefixed
+/// by its int32 size, the reblock/resample fields and local counts appended after the variants).
 pub fn encode(file: &SynthDefFile) -> Result<Vec<u8>, Error> {
     let v3 = file.defs.iter().any(needs_v3);
     let mut out = Vec::new();
@@ -29,12 +29,16 @@ pub fn encode(file: &SynthDefFile) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Whether a def carries any non-default reblock/resample setting (so the file must be version 3).
+/// Whether a def carries any non-default reblock/resample setting or local count (so the file must
+/// be version 3).
 fn needs_v3(def: &SynthDef) -> bool {
     def.block_size != 0
         || def.block_size_index != 0
         || def.resample_factor.to_bits() != 1.0f32.to_bits()
         || def.resample_index != 0
+        || def.num_local_bufs != 0
+        || def.num_local_audio_bus_channels != 0
+        || def.num_local_control_bus_channels != 0
 }
 
 fn encode_def(out: &mut Vec<u8>, def: &SynthDef, v3: bool) -> Result<(), Error> {
@@ -73,6 +77,9 @@ fn encode_def(out: &mut Vec<u8>, def: &SynthDef, v3: bool) -> Result<(), Error> 
         out.extend_from_slice(&def.block_size_index.to_be_bytes());
         out.extend_from_slice(&def.resample_factor.to_be_bytes());
         out.extend_from_slice(&def.resample_index.to_be_bytes());
+        out.extend_from_slice(&def.num_local_bufs.to_be_bytes());
+        out.extend_from_slice(&def.num_local_audio_bus_channels.to_be_bytes());
+        out.extend_from_slice(&def.num_local_control_bus_channels.to_be_bytes());
     }
     Ok(())
 }

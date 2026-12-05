@@ -1,20 +1,14 @@
-//! Graph-owned buffers - plyphon's ports of scsynth's `LocalBuf`, `MaxLocalBufs`, `SetBuf` and
-//! `ClearBuf` (`DelayUGens.cpp`).
+//! Local buffers - plyphon's ports of scsynth's `LocalBuf`, `MaxLocalBufs`, `SetBuf` and `ClearBuf`
+//! (`DelayUGens.cpp`).
 //!
-//! A `LocalBuf` gives its enclosing synth a private buffer that any buffer consumer (`BufWr`,
-//! `BufRd`, `FFT`, ...) can address by number: the buffer's number is `buffer-table capacity +
-//! declaration index` (scsynth's `world->mNumSndBufs + i`), which the buffer io free fns resolve to
-//! the graph-local storage. Like scsynth's `LocalBuf_Ctor`, each `LocalBuf` reads its `numChannels`
-//! and `numFrames` from its inputs when the synth starts, whatever they are wired to, and its
-//! storage is allocated then: the synth's pool block grows to append it, so a synth's local buffers
-//! stay in one region beside its other state. If the pool cannot hold it, the `LocalBuf` outputs
-//! `-1` (no buffer, scsynth's `fbufnum = -1`) and reports done.
-//!
-//! Two deliberate, benign divergences from scsynth. Local-buffer memory is **zeroed** when
-//! allocated (scsynth's `RTAlloc` leaves it uninitialised, so a scsynth local buffer starts with
-//! whatever the pool held): deterministic silence is strictly safer and costs one bounded memset.
-//! And growing the block may copy the synth's earlier state once, on its first block, where scsynth
-//! allocates each buffer separately.
+//! A def's header declares how many local buffers its synths have (scsynth's `mNumLocalSndBufs`); a
+//! version 1 or 2 def has none. A `LocalBuf` names one by index and allocates it when the synth
+//! starts, from its `numChannels` and `numFrames` inputs, whatever they are wired to: the synth's
+//! pool block grows to append the storage, so a synth's local buffers stay in one region beside its
+//! other state. Any buffer consumer (`BufWr`, `BufRd`, `FFT`, ...) addresses it by number,
+//! `buffer-table capacity + index` (scsynth's `world->mNumSndBufs + bufnum`), which the buffer io
+//! free fns resolve to the local storage. Growing the block may copy the synth's earlier state
+//! once, on its first block, where scsynth allocates each buffer separately.
 //!
 //! `SetBuf` and `ClearBuf` apply their write once, in their constructor, as scsynth does - before any
 //! unit's first calc (their first `process` runs as their constructor). Both output a constant `0`
@@ -24,62 +18,91 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{self, BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec, unit_spec_local_buf};
+use crate::unit::{
+    self, BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec, unit_spec_local_buf,
+};
 
-/// `LocalBuf(numChannels, numFrames)`: declares a graph-local buffer and outputs its buffer number
-/// (`buffer-table capacity + declaration index`, held every block), or `-1` if its storage could
-/// not be allocated. Scalar rate; both inputs are read once when the synth starts. The storage
-/// lives beside the synth's other state, persists across blocks, and is freed with the synth.
+/// `LocalBuf(numFrames, numChannels)`, with inputs `[bufnum, numChannels, numFrames]`: allocates
+/// local buffer `bufnum` and outputs its buffer number, or `-1` when it allocates none - the def
+/// has no local buffers or `bufnum` is out of range, an earlier `LocalBuf` holds it, the shape is
+/// under one channel or frame, or the pool cannot hold it, which also marks it done. Scalar rate;
+/// the storage persists across blocks and is freed with the synth.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LocalBuf {
-    /// This buffer's declaration index within the def (assigned at compile, in unit order).
-    index: u32,
+    /// This unit's place among the def's `LocalBuf`s.
+    place: u32,
+    /// The constructor's output.
+    fbufnum: f32,
+    /// `1` once the allocation failed, which runs `ClearUnitOutputs` (`ClearUnitOnMemFailed`).
+    cleared: u32,
+}
+
+/// `LocalBuf_Ctor` up to its `RTAlloc` (DelayUGens.cpp:582-640): the local buffer it allocates, as
+/// `(bufnum, channels, frames)`, given the def's local buffer count, if no earlier `LocalBuf` holds
+/// it.
+fn request(ins: &Inputs<'_>, num_local_bufs: usize) -> Option<(usize, u32, u32)> {
+    if num_local_bufs == 0 || ins.len() < 3 {
+        return None;
+    }
+    // `(int)` of NaN or a float past `int` is undefined; x86 gives `INT_MIN`.
+    let bufnum = usize::try_from(cvtt(ins.control(0))).ok()?;
+    let [channels, frames] = [1, 2].map(|i| cvtt(ins.control(i)));
+    let valid = bufnum < num_local_bufs && channels >= 1 && frames >= 1;
+    valid.then_some((bufnum, channels as u32, frames as u32))
 }
 
 impl Unit for LocalBuf {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        // `LocalBuf_Ctor` (DelayUGens.cpp:614-652); the synth appended the storage just before.
+        self.fbufnum = -1.0;
+        if let Some((bufnum, ..)) = request(&ctx.ins, ctx.local_bufs.len()) {
+            match ctx.local_bufs.owner(bufnum) {
+                // `ClearUnitIfMemFailed` (SC_Unit.h:96-101).
+                0 => {
+                    self.cleared = 1;
+                    ctx.done.mark_done();
+                }
+                owner if owner == self.place + 1 => {
+                    self.fbufnum = (unit::num_buffers(ctx.buffers) + bufnum) as f32;
+                }
+                _ => {}
+            }
+        }
+        *ctx.outs.control(0) = self.fbufnum;
+        DoneAction::Nothing
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // The number every consumer resolves back through the buffer io fns: table capacity + index
-        // (scsynth's `bufnum + world->mNumSndBufs`). Read from the live table so the def stays
-        // engine-agnostic (the capacity is an engine option, unknown at compile).
-        let index = self.index as usize;
-        *ctx.outs.control(0) = if ctx.local_bufs.is_live(index) {
-            (unit::num_buffers(ctx.buffers) + index) as f32
+        if self.cleared != 0 {
+            ctx.outs.audio(0).fill(0.0);
         } else {
-            // The pool could not hold the storage: no buffer (scsynth's `fbufnum = -1`), and the
-            // unit reports done as scsynth's `ClearUnitIfMemFailed` marks it.
-            ctx.done.mark_done();
-            -1.0
-        };
+            // `LocalBuf_Ctor` sets no calc function (undefined behaviour unless scalar); plyphon
+            // holds.
+            *ctx.outs.control(0) = self.fbufnum;
+        }
         DoneAction::Nothing
     }
 }
 
-/// Constructor for [`LocalBuf`]: bakes the declaration index (from the running per-def count) and
-/// declares the buffer, whose shape the synth reads from the inputs when it starts.
+/// Constructor for [`LocalBuf`].
 pub struct LocalBufCtor;
 
 impl UnitDef for LocalBufCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.len() < 2 {
-            return Err(BuildError::WrongInputCount);
-        }
-        // scsynth reads both at ctor: `IN0(0)` channels, `IN0(1)` frames.
-        Ok(unit_spec_local_buf(
-            LocalBuf {
-                index: ctx.local_bufs_so_far as u32,
-            },
-            |ins| (ins.control(0), ins.control(1)),
-        ))
+        let state = LocalBuf {
+            place: ctx.local_bufs_so_far as u32,
+            fbufnum: -1.0,
+            cleared: 0,
+        };
+        Ok(unit_spec_local_buf(state, request))
     }
 }
 
-/// `MaxLocalBufs(count)`: sclang's automatic declaration of a def's `LocalBuf` count. In scsynth it
-/// pre-allocates the graph's `SndBuf` array; plyphon sizes each synth's buffer records from the
-/// actual `LocalBuf` units at compile time, so this unit has no allocation role - it consumes its
-/// input and outputs `0` (scsynth never writes this output, and an untouched scsynth wire reads
-/// `0`). Kept so sclang-compiled defs load unchanged.
+/// `MaxLocalBufs(count)`: what sclang wrote into version 1 and 2 defs to size the local buffers.
+/// scsynth no longer reads it (`MaxLocalBufs_Ctor` only warns); its output stays `0`.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct MaxLocalBufs {
@@ -89,7 +112,6 @@ pub struct MaxLocalBufs {
 
 impl Unit for MaxLocalBufs {
     fn init(&mut self, _ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // The constructor runs no calc; the output starts at zero.
         DoneAction::Nothing
     }
 
@@ -103,10 +125,7 @@ impl Unit for MaxLocalBufs {
 pub struct MaxLocalBufsCtor;
 
 impl UnitDef for MaxLocalBufsCtor {
-    fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.is_empty() {
-            return Err(BuildError::WrongInputCount);
-        }
+    fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
         Ok(unit_spec(MaxLocalBufs { _pad: 0 }))
     }
 }

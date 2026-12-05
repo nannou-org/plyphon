@@ -127,8 +127,7 @@ fn try_compile(units: Vec<UnitSpec>) -> Result<(), BuildError> {
         &rate,
         64,
         32,
-        None,
-        1,
+        &Default::default(),
     )
     .map(|_| ())
 }
