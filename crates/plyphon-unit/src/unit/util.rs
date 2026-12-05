@@ -3,6 +3,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
+use crate::unit::decay;
+use crate::unit::filter::zap;
 use crate::unit::io::sample_channel;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
@@ -134,12 +136,16 @@ impl UnitDef for SumCtor {
 
 /// `Lag.ar/kr(in, lagTime)`: a one-pole smoother that takes `lagTime` seconds to (mostly) reach a
 /// new value - the standard way to de-zipper control changes.
+///
+/// A port of scsynth's `Lag_next` and `Lag_next_1`: the state and coefficient are `f64`, and a new
+/// `lagTime` moves the coefficient across the block (`Lag_next`) or at once at one sample per block
+/// (`Lag_next_1`). The constructor runs `Lag_next` for one sample from an unset `lagTime`.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Lag {
+    b1: f64,
+    y1: f64,
     lag_time: f32,
-    b1: f32,
-    y: f32,
     /// `0`/`1`: whether `in` is audio-rate.
     in_audio: u32,
 }
@@ -147,39 +153,52 @@ pub struct Lag {
 impl Lag {
     const IN: usize = 0;
     const TIME: usize = 1;
+
+    /// `Lag_next`, ramping a new coefficient across the block, or `Lag_next_1` if not `ramp`.
+    fn next(&mut self, ctx: &mut ProcessCtx<'_>, ramp: bool) {
+        let lag = ctx.ins.control(Self::TIME);
+        let (mut y1, mut b1) = (self.y1, self.b1);
+        let mut b1_slope = 0.0;
+        if lag != self.lag_time {
+            self.b1 = if lag == 0.0 {
+                0.0
+            } else {
+                math::exp(decay::LOG001 / (lag as f64 * ctx.own.sample_rate))
+            };
+            if ramp {
+                b1_slope = (self.b1 - b1) * ctx.own.slope_factor;
+            } else {
+                b1 = self.b1;
+            }
+            self.lag_time = lag;
+        }
+        let x = ctx.ins.control(Self::IN) as f64;
+        let audio = if self.in_audio != 0 {
+            ctx.ins.audio(Self::IN)
+        } else {
+            &[]
+        };
+        for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
+            b1 += b1_slope;
+            let y0 = audio.get(i).map_or(x, |&x| x as f64);
+            y1 = y0 + b1 * (y1 - y0);
+            *o = y1 as f32;
+        }
+        self.y1 = zap(y1);
+    }
 }
 
 impl Unit for Lag {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // Start at the input value (scsynth's `m_y1 = ZIN0(0)`) so the first block holds steady
-        // instead of ramping up from zero - the coefficient is still computed lazily in `process`,
-        // whose sentinel also catches later `lagTime` changes.
-        self.y = ctx.ins.control(Self::IN);
-        self.process(ctx)
+        // Start at the input value (scsynth's `m_y1 = ZIN0(0)`), then `Lag_next(unit, 1)`.
+        self.y1 = ctx.ins.control(Self::IN) as f64;
+        self.next(ctx, true);
+        DoneAction::Nothing
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let lag_time = ctx.ins.control(Self::TIME);
-        if lag_time != self.lag_time {
-            self.b1 = smoothing_coef(lag_time, ctx.own.sample_rate as f32);
-            self.lag_time = lag_time;
-        }
-        let b1 = self.b1;
-        let mut y = self.y;
-        let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                y = x + b1 * (y - x);
-                *o = y;
-            }
-        } else {
-            let x = ctx.ins.control(Self::IN);
-            for o in out.iter_mut() {
-                y = x + b1 * (y - x);
-                *o = y;
-            }
-        }
-        self.y = ops::zapgremlins(y);
+        let ramp = ctx.outs.audio(0).len() != 1;
+        self.next(ctx, ramp);
         DoneAction::Nothing
     }
 }
@@ -190,9 +209,9 @@ pub struct LagCtor;
 impl UnitDef for LagCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
         Ok(unit_spec(Lag {
-            lag_time: -1.0, // force coefficient computation on the first block
             b1: 0.0,
-            y: 0.0,
+            y1: 0.0,
+            lag_time: f32::NAN, // scsynth's `uninitializedControl`
             in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
         }))
     }
