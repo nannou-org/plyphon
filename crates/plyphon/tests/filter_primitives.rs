@@ -485,43 +485,92 @@ fn delay1_and_delay2_pass_signal_transparently() {
     }
 }
 
-#[test]
-fn apf_passes_all_frequencies() {
-    // An all-pass is magnitude-flat: both tones survive its phase shift.
-    let o = on_mix(
-        "APF",
-        vec![InputRef::Constant(1000.0), InputRef::Constant(0.9)],
-    );
-    assert!(o.iter().all(|s| s.is_finite()));
-    let (low, high) = ratio(&o);
-    assert!(
-        low > 0.1 && high > 0.1,
-        "APF should pass both tones: {low}, {high}"
-    );
-}
+/// Samples 0, 1, 31 and 63 of blocks 0-3 at audio rate, then blocks 0-3 at control rate, from
+/// scsynth compiled at ad64eee. Each input is coded: `s` the signal `(k % 7 - 3) / 10` at frame `k`
+/// (`A2K` of it at control rate), `p` a control taking the second value from block 2, `c` the next
+/// constant.
+#[rustfmt::skip]
+const SCSYNTH: [(&str, [f32; 2], &str, &[f32], [u32; 20]); 2] = [
+    ("APF", [1000.0, 2000.0], "spc", &[0.9], [
+        0xbe99999a, 0xbee2d0e5, 0x3f91ced5, 0xbf2dd0e7, 0xbf1c8f26, 0xbf8721d6, 0xbf143545,
+        0x3eac02d0, 0x3eb01e5a, 0x3eb8bfd8, 0xbe3f0c2a, 0x3ed26a50, 0x3f4e6796, 0x3fc016dc,
+        0x3f6bcb41, 0xbee849cb, 0xbe99999a, 0xbe4ccccd, 0xbdcccccd, 0x00000000,
+    ]),
+    ("Slew", [1000.0, 2000.0], "spc", &[500.0], [
+        0xbe99999a, 0xbe8eeeef, 0x00000000, 0x3e066667, 0x3df77778, 0x3de22222, 0x3dcccccd,
+        0x3df77778, 0x3de22222, 0x3dcccccd, 0x3e4ccccd, 0x3e577778, 0x3e4ccccd, 0x3e422222,
+        0x3e777778, 0x3e4ccccd, 0xbe99999a, 0xbe4ccccd, 0xbdcccccd, 0x00000000,
+    ]),
+];
 
 #[test]
-fn slew_limits_the_rate_of_change() {
-    // A 200 Hz sine (amplitude 1) slew-limited to ±100/s can only climb ~0.25 over a half-cycle, so
-    // its amplitude is throttled well below the input's.
-    let out = run(vec![
-        sin(200.0),
-        UnitSpec::new(
-            "Slew",
-            Rate::Audio,
-            vec![
-                InputRef::Unit { unit: 0, output: 0 },
-                InputRef::Constant(100.0),
-                InputRef::Constant(100.0),
-            ],
-            1,
-        ),
-        out(1),
-    ]);
-    assert!(out.iter().all(|s| s.is_finite()));
-    let peak = out.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-    assert!(
-        peak > 0.05 && peak < 0.5,
-        "Slew should throttle the amplitude, peak {peak}"
+fn filters_match_scsynth() {
+    let (u, c) = (
+        |unit| InputRef::Unit { unit, output: 0 },
+        InputRef::Constant,
     );
+    for (name, [from, to], code, consts, expected) in SCSYNTH {
+        let ins = |sig| {
+            let mut consts = consts.iter().copied();
+            let input = |k| match k {
+                's' => u(sig),
+                'p' => InputRef::Param(0),
+                _ => c(consts.next().unwrap()),
+            };
+            code.chars().map(input).collect::<Vec<_>>()
+        };
+        let (mut controller, _nrt, mut world) = engine(Options {
+            input_channels: 1,
+            ..Options::default()
+        });
+        let units = vec![
+            UnitSpec::new("In", Rate::Audio, vec![c(2.0)], 1),
+            UnitSpec::new("A2K", Rate::Control, vec![u(0)], 1),
+            UnitSpec::new(name, Rate::Audio, ins(0), 1),
+            UnitSpec::new(name, Rate::Control, ins(1), 1),
+            UnitSpec::new("DC", Rate::Audio, vec![u(3)], 1),
+            UnitSpec::new("Out", Rate::Audio, vec![c(0.0), u(2), u(4)], 0),
+        ];
+        let params = vec![plyphon::Param::control("p", from)];
+        controller.add_synthdef(SynthDef {
+            name: "f".to_string(),
+            params,
+            units,
+        });
+        let node = controller
+            .synth_new("f", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let (mut ar, mut kr) = (vec![], vec![]);
+        for b in 0..4 {
+            if b == 2 {
+                controller.set_control(node, 0, to).unwrap();
+            }
+            let input: Vec<f32> = (0..64)
+                .map(|j| (((b * 64 + j) % 7) as f32 - 3.0) / 10.0)
+                .collect();
+            let mut out = [0.0f32; 128];
+            world.fill_duplex(&mut out, 2, &input, 1);
+            ar.extend([0, 1, 31, 63].map(|i| out[2 * i].to_bits()));
+            kr.push(out[1].to_bits());
+        }
+        assert_eq!([ar, kr].concat(), expected, "{name} {code}");
+    }
+}
+
+/// `HPZ1.kr(Line.kr(0, 750, 1))`: a control-rate filter reads a control-rate input once per block,
+/// as in the `HPZ1.kr(A2K.kr(trigger))` Oceanode samplers detect triggers with, so a line rising by
+/// 1 a block reads as 0.5 (scsynth's `HPZ1_next` for one sample).
+#[test]
+fn hpz1_kr_reads_a_control_rate_input() {
+    let line = [0.0, 750.0, 1.0, 0.0].map(InputRef::Constant).to_vec();
+    let unit =
+        |name, rate, unit| UnitSpec::new(name, rate, vec![InputRef::Unit { unit, output: 0 }], 1);
+    let (hpz1, dc) = (unit("HPZ1", Rate::Control, 0), unit("DC", Rate::Audio, 1));
+    let units = vec![
+        UnitSpec::new("Line", Rate::Control, line, 1),
+        hpz1,
+        dc,
+        out(2),
+    ];
+    assert!(run(units).iter().all(|&s| s == 0.5));
 }

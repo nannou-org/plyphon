@@ -2,7 +2,7 @@
 //! coef*LocalIn`, fed back via `LocalOut`, decays by `coef` each block once the injection stops.
 
 use plyphon::{
-    AddAction, BuildError, InputRef, Options, ROOT_GROUP_ID, Rate, RateInfo, SynthDef,
+    AddAction, BuildError, InputRef, Options, Param, ROOT_GROUP_ID, Rate, RateInfo, SynthDef,
     UnitRegistry, UnitSpec, World, engine,
 };
 
@@ -356,6 +356,68 @@ fn in_feedback_reads_last_block_unless_it_read_it_then() {
         }
         assert_eq!(firsts, [0.0, 0.8, 0.8, 0.0, 0.8, 0.0]);
     }
+}
+
+#[test]
+fn in_keeps_its_last_bus_for_a_bus_number_off_the_bus() {
+    // As compiled scsynth: bus -1 leaves `In`/`InFeedback` reading bus 1, and bus 200 reads as
+    // silence since the channel it names is past the last bus. NaN converts to x86's `INT_MIN`,
+    // which keeps the window and passes the bus guard.
+    for reader in ["In", "InFeedback"] {
+        let (mut controller, _nrt, mut world) = private_bus_engine();
+        let mut read = reader_def("read", reader, 0.0);
+        read.params.push(Param::control("bus", 1.0));
+        read.units[0].inputs[0] = InputRef::Param(0);
+        controller.add_synthdef(read);
+        controller.add_synthdef(writer_def("write", 0.5, 1.0));
+        let [_, r] = ["write", "read"].map(|def| {
+            controller
+                .synth_new(def, ROOT_GROUP_ID, AddAction::Tail)
+                .unwrap()
+        });
+        let firsts = [1.0, -1.0, 200.0, f32::NAN].map(|bus| {
+            controller.set_control(r, 0, bus).unwrap();
+            one(&mut world)
+        });
+        assert_eq!(firsts, [0.5, 0.5, 0.0, 0.5], "{reader}");
+    }
+}
+
+#[test]
+fn control_rate_in_feedback_reads_each_ticks_first_sample() {
+    // As compiled scsynth: a reblocked `InFeedback.kr` reads each tick's first `Phasor` sample.
+    let (mut c, _nrt, mut world) = private_bus_engine();
+    let mut write = writer_def("write", 0.0, 1.0);
+    let phasor = [0.0, 1.0, 0.0, 1e9, 0.0].map(InputRef::Constant).to_vec();
+    write.units[0] = UnitSpec::new("Phasor", Rate::Audio, phasor, 1);
+    let mut read = reader_def("read", "InFeedback", 1.0);
+    read.units[0].rate = Rate::Control;
+    let held = UnitSpec::new("DC", Rate::Audio, vec![read.units[1].inputs[1]], 1);
+    read.units.insert(1, held);
+    read.units[2].inputs[1] = InputRef::Unit { unit: 1, output: 0 };
+    c.add_synthdef(write);
+    c.add_synthdef_rate(read, Some(16), 1);
+    for def in ["write", "read"] {
+        c.synth_new(def, ROOT_GROUP_ID, AddAction::Tail).unwrap();
+    }
+    let mut buf = [0.0f32; 2 * BLOCK];
+    world.fill(&mut buf, 1);
+    assert_eq!([0, 48, 64, 112].map(|j| buf[j]), [0.0, 48.0, 64.0, 112.0]);
+}
+
+#[test]
+fn reblocked_in_judges_its_bus_on_the_first_tick() {
+    // As compiled scsynth: a reblocked `In.ar` does not read a later `ReplaceOut` in its own graph.
+    let (mut c, _nrt, mut world) = private_bus_engine();
+    let (mut read, mut write) = (reader_def("read", "In", 1.0), writer_def("w", 0.5, 1.0));
+    write.units[1].name = "ReplaceOut".to_string();
+    write.units[1].inputs[1] = InputRef::Unit { unit: 2, output: 0 };
+    read.units.extend(write.units);
+    c.add_synthdef_reblocked(read, 16);
+    c.synth_new("read", ROOT_GROUP_ID, AddAction::Tail).unwrap();
+    let mut buf = [0.0f32; 128];
+    world.fill(&mut buf, 1);
+    assert!(buf.iter().all(|&s| s == 0.0), "{buf:?}");
 }
 
 #[test]

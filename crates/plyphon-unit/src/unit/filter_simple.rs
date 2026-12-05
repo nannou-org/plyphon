@@ -5,9 +5,8 @@
 //! These carry only a sample or two of history and either fixed coefficients (the `*Z*` FIR
 //! filters), none at all (the unit delays, `Slope` and `Flip`), or a two-pole allpass (`APF`). The
 //! FIR filters and `Slope`/`Slew` seed their history from the current input in [`Unit::init`],
-//! matching scsynth's constructors. Feedback state (`APF`) is `f64`, flushed with `zap`.
-
-use core::f64::consts::TAU;
+//! matching scsynth's constructors. Feedback state (`APF`) is `f64`, flushed with `zap`. Each reads
+//! its input as scsynth's `ZIN(0)` does, so at control rate it filters a control-rate input.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -34,7 +33,7 @@ impl Unit for LPZ1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (0.5 * (x0 + x1)) as f32;
             x1 = x0;
@@ -59,7 +58,7 @@ impl Unit for HPZ1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (0.5 * (x0 - x1)) as f32;
             x1 = x0;
@@ -85,7 +84,7 @@ impl Unit for Slope {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let sr = ctx.own.sample_rate;
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (sr * (x0 - x1)) as f32;
             x1 = x0;
@@ -115,7 +114,7 @@ macro_rules! fir2 {
 
             fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
                 let (mut $x1, mut $x2) = (self.x1, self.x2);
-                for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+                for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
                     let $x0 = x as f64;
                     *o = ($body) as f32;
                     $x2 = $x1;
@@ -216,7 +215,7 @@ impl Unit for Delay1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             *o = x1 as f32;
             x1 = x as f64;
         }
@@ -265,7 +264,7 @@ impl Unit for Delay2 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let (mut x1, mut x2) = (self.x1, self.x2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             *o = x2 as f32;
             x2 = x1;
             x1 = x as f64;
@@ -309,13 +308,17 @@ impl Unit for Slew {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let sample_dur = 1.0 / ctx.own.sample_rate;
-        let upf = ctx.ins.control(Self::UP) as f64 * sample_dur;
-        let dnf = -(ctx.ins.control(Self::DN) as f64) * sample_dur;
+        // `Slew_next`'s `float` sample duration and limits, `dnf` as `0.f - dn * sampleDur`
+        // (`FilterUGens.cpp:1767`).
+        let sample_dur = ctx.own.sample_dur as f32;
+        let upf = (ctx.ins.control(Self::UP) * sample_dur) as f64;
+        let dnf = (0.0 - ctx.ins.control(Self::DN) * sample_dur) as f64;
         let mut level = self.level;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let slope = x as f64 - level;
-            level += slope.min(upf).max(dnf); // clip(slope, dnf, upf)
+            // `sc_clip`: `std::max(std::min(slope, upf), dnf)`, which keeps a NaN slope.
+            let slope = if upf < slope { upf } else { slope };
+            level += if slope < dnf { dnf } else { slope };
             *o = level as f32;
         }
         self.level = level;
@@ -337,6 +340,12 @@ impl UnitDef for SlewCtor {
 
 /// `APF.ar(in, freq, radius)`: a two-pole all-pass, passing all frequencies with a
 /// frequency-dependent phase shift.
+///
+/// As scsynth's `APF_next` (`FilterUGens.cpp:1413`), a block whose parameters changed moves the
+/// coefficients from the old to the new values every three samples (`mFilterLoops`), so at one
+/// sample per block and in the constructor the new coefficients apply from the next block. Within
+/// each group of three, the second sample's `b2` tap reads the output from three samples back and
+/// the third's the previous output, as scsynth's unrolled loop does.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct APF {
@@ -352,31 +361,43 @@ pub struct APF {
 
 impl Unit for APF {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let freq = ctx.ins.control(1);
-        let reson = ctx.ins.control(2);
+        let (freq, reson) = (ctx.ins.control(1), ctx.ins.control(2));
+        let out = ctx.outs.audio(0);
+        let (loops, remain) = (out.len() / 3, out.len() % 3);
+        let (mut b1, mut b2) = (self.b1, self.b2);
+        let mut slope = None;
         if freq != self.freq || reson != self.reson {
-            let w = freq as f64 * TAU / ctx.own.sample_rate;
-            self.b1 = 2.0 * reson as f64 * math::cos(w);
-            self.b2 = -(reson as f64 * reson as f64);
-            self.freq = freq;
-            self.reson = reson;
+            // `2.f * reson` and `reson * reson` are float.
+            let w = freq as f64 * ctx.own.radians_per_sample;
+            let b1_next = (2.0 * reson) as f64 * math::cos(w);
+            let b2_next = -(reson * reson) as f64;
+            let filter_slope = if loops == 0 { 0.0 } else { 1.0 / loops as f64 };
+            slope = Some([(b1_next - b1) * filter_slope, (b2_next - b2) * filter_slope]);
+            (self.b1, self.b2, self.freq, self.reson) = (b1_next, b2_next, freq, reson);
         }
-        let (b1, b2) = (self.b1, self.b2);
-        let (mut y1, mut y2) = (self.y1, self.y2);
-        let (mut x1, mut x2) = (self.x1, self.x2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
-            let x0 = x as f64;
+        // An audio-rate `APF` holds a control-rate input over the block, where scsynth reads the
+        // block from past the input's `mScalarValue` (undefined behaviour).
+        let input = sig(&ctx.ins, 0);
+        let (mut y1, mut y2, mut x1, mut x2) = (self.y1, self.y2, self.x1, self.x2);
+        for i in (0..loops).map(|g| 3 * g) {
+            let x0 = input.at(i) as f64;
+            let y0 = x0 + b1 * (y1 - x1) + b2 * (y2 - x2);
+            x2 = input.at(i + 1) as f64;
+            y2 = x2 + b1 * (y0 - x0) + b2 * (y2 - x1);
+            x1 = input.at(i + 2) as f64;
+            y1 = x1 + b1 * (y2 - x2) + b2 * (y2 - x0);
+            out[i..i + 3].copy_from_slice(&[y0 as f32, y2 as f32, y1 as f32]);
+            if let Some([s1, s2]) = slope {
+                (b1, b2) = (b1 + s1, b2 + s2);
+            }
+        }
+        for (i, o) in (3 * loops..).zip(&mut out[3 * loops..3 * loops + remain]) {
+            let x0 = input.at(i) as f64;
             let y0 = x0 + b1 * (y1 - x1) + b2 * (y2 - x2);
             *o = y0 as f32;
-            y2 = y1;
-            y1 = y0;
-            x2 = x1;
-            x1 = x0;
+            (y2, y1, x2, x1) = (y1, y0, x1, x0);
         }
-        self.y1 = zap(y1);
-        self.y2 = zap(y2);
-        self.x1 = x1;
-        self.x2 = x2;
+        (self.y1, self.y2, self.x1, self.x2) = (zap(y1), zap(y2), x1, x2);
         DoneAction::Nothing
     }
 }
@@ -396,7 +417,7 @@ impl UnitDef for APFCtor {
             y2: 0.0,
             x1: 0.0,
             x2: 0.0,
-            freq: f32::NAN, // force coefficient computation on the first block
+            freq: f32::NAN, // scsynth's `uninitializedControl`
             reson: f32::NAN,
         }))
     }

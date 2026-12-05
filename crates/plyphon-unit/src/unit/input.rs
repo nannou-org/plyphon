@@ -5,6 +5,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::decay::LOG001;
+use crate::unit::env::cvtt;
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{self, BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec, unit_spec_aux};
 use plyphon_dsp::bus::Buses;
@@ -14,24 +15,32 @@ use plyphon_dsp::{math, ops};
 /// `In.ar(bus, numChannels)` / `In.kr(bus, numChannels)`: reads `numChannels` consecutive bus
 /// channels starting at `bus`, one per output. `In.ar` reads the audio bus bank, `In.kr` the
 /// control bus bank, chosen by the unit's rate. The number of channels is fixed at build time (it
-/// determines how many outputs the unit has). Channels past the end of the bus read as zero.
+/// determines how many outputs the unit has). As scsynth's `IOUnit`, it reads through a
+/// `BusWindow`, so a bus number off the bus leaves it reading its last bus, while a channel whose
+/// number (`bus + i`) is past the last one reads as zero.
 ///
 /// `In.ar` reads a channel only if it was written *this* block (scsynth's `In_next_a` touched
 /// check), outputting zero otherwise - so a reader ordered before its writer, or whose writer was
-/// freed, hears silence rather than the last-written block frozen. `InFeedback` is the same unit
-/// with a `[used, age]` pair per channel in its aux memory: as scsynth's `InFeedback_next_a`, it
-/// also reads a channel written last block, for one-block-delay feedback, unless it read the
+/// freed, hears silence rather than the last-written block frozen. A reblocked graph judges each
+/// channel on its first tick (scsynth's `In_next_a_reblock` touched cache), kept as the `age` of
+/// a `[used, age]` pair per channel in the unit's aux memory. `InFeedback` is the same unit with
+/// `feedback` set: as scsynth's `InFeedback_next_a`, it also reads a channel written last block, for one-block-delay feedback, unless it read the
 /// channel in the block it was written, which then reads as silence once. A new bus number clears
-/// every channel's used mark. `In.kr` reads the control bus unconditionally, as scsynth's
-/// `In_next_k` does.
+/// every channel's used mark. `InFeedback` reads the audio bus at control rate too, the first sample
+/// of each tick, as `InFeedback_Ctor` (IOUGens.cpp:1066-1095) always picks the audio calc. `In.kr`
+/// reads the control bus unconditionally, as scsynth's `In_next_k` does.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct In {
     num_channels: u32,
-    /// `0`/`1`: whether this reads the audio (`In.ar`) or control (`In.kr`) bus bank.
+    /// `0`/`1`: whether this reads the audio (`In.ar`, `InFeedback`) or control (`In.kr`) bus bank.
     audio: u32,
-    /// The bus number last seen (scsynth's `m_fbusChannel`, `-1` before the first calc).
-    fbus_channel: f32,
+    /// `0`/`1`: whether this also reads a channel written last block (`InFeedback`).
+    feedback: u32,
+    /// `0`/`1`: whether this runs below audio rate, one sample per tick.
+    kr: u32,
+    /// The bus window, its bus number `NaN` before the first calc (`-1` for `InFeedback`).
+    window: BusWindow,
 }
 
 impl In {
@@ -46,27 +55,44 @@ impl Unit for In {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let fbus_channel = ctx.ins.control(Self::BUS);
-        let base = fbus_channel as usize;
         let num_channels = self.num_channels as usize;
         if self.audio != 0 {
             let factor = ctx.resample_factor;
             let num_ticks = (ctx.buses.audio().block_size() / ctx.audio.block_size).max(1) * factor;
             let flags = ctx.aux.cast_mut::<[u32; 2]>();
-            if fbus_channel != self.fbus_channel {
+            if fbus_channel != self.window.fbus_channel {
                 flags.iter_mut().for_each(|[used, _]| *used = 0);
-                self.fbus_channel = fbus_channel;
             }
-            for o in 0..num_channels {
+            let num_buses = unit::num_audio_buses(ctx.buses);
+            self.window.update(fbus_channel, num_channels, num_buses);
+            for (o, flag) in flags.iter_mut().enumerate().take(num_channels) {
                 let dst = ctx.outs.audio(o);
-                // This sub-block tick reads its `dst.len() / factor` World-rate samples of the
-                // World-block-wide bus channel and zero-order-holds them up to the wire's full length.
-                // For an ordinary graph (`tick` 0, `factor` 1) this is a straight copy of the channel.
-                let world_samples = dst.len() / factor;
-                let offset = ctx.tick * world_samples;
-                let written = |n| unit::audio_in_touched(ctx.buses, base + o, n);
-                let live = match flags.get_mut(o) {
-                    None => written(ctx.buf_counter),
-                    Some([used, age]) => {
+                // This sub-block tick reads the World-block-wide bus channel from `tick * len /
+                // factor` (scsynth's `mTickCounter * inNumSamples * resample`, IOUGens.cpp:775) and
+                // zero-order-holds it up to the wire's full length. For an ordinary graph (`tick` 0,
+                // `factor` 1) this is a straight copy of the channel.
+                let span = if self.kr != 0 {
+                    ctx.audio.block_size
+                } else {
+                    dst.len()
+                };
+                let offset = ctx.tick * span / factor;
+                let ch = self.window.first as usize + o;
+                // `AudioBusGuard`: the channel the bus number asks for must be on the bus. A NaN or
+                // out-of-range `fbus + i` converts with undefined behaviour in scsynth; plyphon takes
+                // x86's `INT_MIN`, which passes. A window channel then past the bus (more channels than
+                // buses) reads past scsynth's bus arrays (undefined behaviour); plyphon reads it as
+                // never written.
+                let valid = cvtt(fbus_channel + o as f32) < num_buses as i32;
+                let written = |n| unit::audio_in_touched(ctx.buses, ch, n);
+                let live = match flag {
+                    [_, age] if self.feedback == 0 => {
+                        if ctx.tick == 0 {
+                            *age = if written(ctx.buf_counter) { 0 } else { 2 };
+                        }
+                        valid && *age == 0
+                    }
+                    [used, age] => {
                         // How many blocks ago the channel was written, judged on the first tick.
                         if ctx.tick == 0 {
                             *age = match ctx.buf_counter {
@@ -75,21 +101,21 @@ impl Unit for In {
                                 _ => 2,
                             };
                         }
-                        let live = *age == 0 || *age == 1 && *used == 0;
-                        if *age == 0 {
+                        let live = valid && (*age == 0 || *age == 1 && *used == 0);
+                        if valid && *age == 0 {
                             *used = 1;
-                        } else if !live && (*age > 1 || ctx.tick == num_ticks - 1) {
+                        } else if !live && (!valid || *age > 1 || ctx.tick == num_ticks - 1) {
                             *used = 0;
                         }
                         live
                     }
                 };
-                let chan = unit::audio_in(ctx.buses, base + o);
-                if live && chan.len() >= offset + world_samples {
+                let chan = unit::audio_in(ctx.buses, ch);
+                if live {
                     if factor == 1 {
                         // The common (non-oversampled) case: a straight copy, with no per-sample
                         // division for the compiler to grind through.
-                        dst.copy_from_slice(&chan[offset..offset + world_samples]);
+                        dst.copy_from_slice(&chan[offset..offset + dst.len()]);
                     } else {
                         for (j, slot) in dst.iter_mut().enumerate() {
                             *slot = chan[offset + j / factor];
@@ -100,8 +126,10 @@ impl Unit for In {
                 }
             }
         } else {
+            let num_buses = unit::num_control_buses(ctx.buses);
+            self.window.update(fbus_channel, num_channels, num_buses);
             for o in 0..num_channels {
-                *ctx.outs.control(o) = unit::control_in(ctx.buses, base + o);
+                *ctx.outs.control(o) = self.window.read(ctx.buses, fbus_channel, o);
             }
         }
         DoneAction::Nothing
@@ -116,58 +144,68 @@ pub struct InCtor {
 
 impl UnitDef for InCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        let audio = ctx.rate == Rate::Audio;
-        let flags = if self.feedback && audio {
-            ctx.num_outputs * 8
-        } else {
-            0
-        };
+        let audio = self.feedback || ctx.rate == Rate::Audio;
+        let flags = if audio { ctx.num_outputs * 8 } else { 0 };
         let state = In {
             num_channels: ctx.num_outputs as u32,
             audio: audio as u32,
-            fbus_channel: -1.0,
+            feedback: self.feedback as u32,
+            kr: (ctx.rate != Rate::Audio) as u32,
+            window: BusWindow {
+                fbus_channel: if self.feedback { -1.0 } else { f32::NAN },
+                first: 0,
+            },
         };
         Ok(unit_spec_aux(state, flags, 4))
     }
 }
 
-/// The control-bus channel window of scsynth's `IOUnit` (`m_fbusChannel`/`m_bus`), as
-/// `IO_k_update_channels` maintains it: the window moves only when the bus number changes *and*
-/// all `num_channels` channels from it lie on the control bus. Otherwise it stays where it was -
-/// on channel 0, where the constructor points it, if no valid bus has been seen.
+/// The bus channel window of scsynth's `IOUnit` (`m_fbusChannel`/`m_bus`), as
+/// `IO_k_update_channels` and `IO_a_update_channels` maintain it: the window moves only when the bus
+/// number changes *and* all `num_channels` channels from it lie on the bus. Otherwise it stays where
+/// it was - on channel 0, where the constructor points it, if no valid bus has been seen.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-struct ControlBusWindow {
-    /// The bus number last seen (scsynth's `m_fbusChannel`, `-1` before the first calc).
+struct BusWindow {
+    /// The bus number last seen (scsynth's `m_fbusChannel`): `NaN` before `In`'s first calc
+    /// (IOUGens.cpp:849), `-1` before `InFeedback`'s or `InTrig`'s.
     fbus_channel: f32,
-    /// The control bus channel the window starts at (scsynth's `m_bus - mControlBus`).
+    /// The bus channel the window starts at (scsynth's `m_bus - mAudioBus` over the block length,
+    /// or `m_bus - mControlBus`).
     first: u32,
 }
 
-impl ControlBusWindow {
+impl BusWindow {
     /// A window at channel 0, with no bus number seen yet.
-    const NEW: ControlBusWindow = ControlBusWindow {
+    const NEW: BusWindow = BusWindow {
         fbus_channel: -1.0,
         first: 0,
     };
 
-    /// `IO_k_update_channels`: move to bus `fbus_channel` if it changed and fits.
-    fn update(&mut self, fbus_channel: f32, num_channels: usize, num_control_buses: usize) {
+    /// `IO_k_update_channels`/`IO_a_update_channels`: move to bus `fbus_channel` if it changed and
+    /// fits on the `num_buses` channels.
+    fn update(&mut self, fbus_channel: f32, num_channels: usize, num_buses: usize) {
         if fbus_channel != self.fbus_channel {
             self.fbus_channel = fbus_channel;
-            let bus_channel = fbus_channel as i32;
+            // A NaN or out-of-range bus number converts with undefined behaviour in scsynth; plyphon
+            // takes x86's `INT_MIN`, which keeps the window, as does an `int` overflow of the last
+            // channel (also undefined).
+            let bus_channel = cvtt(fbus_channel);
             let last_channel = bus_channel as i64 + num_channels as i64;
-            if !(bus_channel < 0 || last_channel > num_control_buses as i64) {
+            if !(bus_channel < 0 || last_channel > num_buses as i64) {
                 self.first = bus_channel as u32;
             }
         }
     }
 
     /// `readControlBus(bus + i, firstOutputChannel + i, maxChannel)`: channel `i` of the window,
-    /// or zero when the channel the bus number asks for (`(int)fbus + i`) is past the control bus.
+    /// or zero when the channel the bus number asks for (`(int)fbus + i`, wrapping as scsynth's
+    /// unsigned sum) is past the control bus. A NaN or out-of-range bus converts as x86 does (see
+    /// [`update`](Self::update)); a window channel then past the bus reads past scsynth's bus
+    /// (undefined behaviour), and 0 in plyphon.
     fn read(&self, buses: &Buses, fbus_channel: f32, i: usize) -> f32 {
-        let wanted = fbus_channel as i32 as i64 + i as i64;
-        if wanted < unit::num_control_buses(buses) as i64 {
+        let wanted = cvtt(fbus_channel).wrapping_add(i as i32);
+        if wanted < unit::num_control_buses(buses) as i32 {
             unit::control_in(buses, self.first as usize + i)
         } else {
             0.0
@@ -189,7 +227,7 @@ impl ControlBusWindow {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct InTrig {
-    window: ControlBusWindow,
+    window: BusWindow,
     num_channels: u32,
     /// `0`/`1`: whether this is an audio-rate (always silent) `InTrig`.
     audio: u32,
@@ -259,7 +297,7 @@ impl UnitDef for InTrigCtor {
             return Err(BuildError::WrongInputCount);
         }
         Ok(unit_spec(InTrig {
-            window: ControlBusWindow::NEW,
+            window: BusWindow::NEW,
             num_channels: ctx.num_outputs as u32,
             audio: (ctx.rate == Rate::Audio) as u32,
         }))
@@ -281,7 +319,7 @@ const MAX_LAGS: usize = 16;
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LagIn {
-    window: ControlBusWindow,
+    window: BusWindow,
     num_channels: u32,
     /// The lag coefficient (scsynth's `m_b1`).
     b1: f32,
@@ -357,7 +395,7 @@ impl UnitDef for LagInCtor {
             return Err(BuildError::WrongInputCount);
         }
         Ok(unit_spec(LagIn {
-            window: ControlBusWindow::NEW,
+            window: BusWindow::NEW,
             num_channels: ctx.num_outputs as u32,
             b1: 0.0,
             y1: [0.0; MAX_LAGS],
