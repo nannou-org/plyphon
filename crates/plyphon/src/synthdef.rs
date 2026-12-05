@@ -47,10 +47,11 @@ pub struct Param {
     pub name: String,
     /// Initial value.
     pub default: f32,
-    /// The rate of the parameter's *output*. `Control` (the default) is an ordinary control; `Audio`
-    /// is an `AudioControl` - its value is lifted to an audio wire each block, so it can feed
-    /// audio-rate inputs and read a whole audio bus block through `/n_mapa`. `Scalar`/`Demand` behave
-    /// as `Control`. The `/n_set`/`/n_map`/`/c_get` target (the parameter's stored value) is unaffected.
+    /// The rate of the parameter's control UGen. `Control` (the default) is an ordinary control;
+    /// `Audio` is an `AudioControl` - its value is lifted to an audio wire each block, so it can feed
+    /// audio-rate inputs and read a whole audio bus block through `/n_mapa`. `Scalar` (a `Control.ir`)
+    /// and `Demand` are read once when the synth starts, as scsynth leaves them out of the calc list.
+    /// The `/n_set`/`/n_map`/`/c_get` target (the parameter's stored value) is unaffected.
     pub rate: Rate,
     /// Whether this is a `TrigControl`: its value is seen for exactly the block it is set, then resets
     /// to `0` (scsynth's "output then zero the control").
@@ -67,6 +68,11 @@ pub struct Param {
 }
 
 impl Param {
+    /// Whether only the constructor computes this parameter's output.
+    fn ctor_only(&self) -> bool {
+        matches!(self.rate, Rate::Scalar | Rate::Demand)
+    }
+
     /// A control-rate parameter (the common case).
     pub fn control(name: impl Into<String>, default: f32) -> Self {
         Param {
@@ -334,6 +340,7 @@ impl SynthDef {
                     value_slot,
                     wire,
                     b1: lag_coef(lag, control_rate),
+                    ctor_only: param.ctor_only(),
                 });
             } else {
                 let wire = num_control_wires;
@@ -344,8 +351,9 @@ impl SynthDef {
                     value_slot,
                     wire,
                     trig: param.is_trig,
+                    ctor_only: param.ctor_only(),
                 });
-                if param.is_trig {
+                if param.is_trig && !param.ctor_only() {
                     trig_params.push(value_slot);
                 }
             }

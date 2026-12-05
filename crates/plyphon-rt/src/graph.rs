@@ -332,9 +332,13 @@ impl Graph {
                       audio: &mut [f32],
                       lag_state: &mut [f32],
                       audio_state: &mut [AudioParamState]| {
-            // `Control`/`TrigControl`: the mapped value, or 0 from `TrigControl_Ctor`.
+            // `Control`/`TrigControl`: the mapped value, or 0 from `TrigControl_Ctor`. One computed
+            // only in its constructor is left out of the calc.
             let [start, end] = slot.control.map(|i| i as usize);
-            for cp in &def.control_params()[start..end] {
+            for cp in def.control_params()[start..end]
+                .iter()
+                .filter(|cp| ctor || !cp.ctor_only)
+            {
                 let value = maps.read(buses, ctrl, cp.param, cp.value_slot);
                 ctrl[cp.wire as usize] = if ctor && cp.trig { 0.0 } else { value };
             }
@@ -345,6 +349,9 @@ impl Graph {
                 let [start, end] = slot.lag.map(|i| i as usize);
                 let lags = def.lag_params()[start..end].iter();
                 for (lp, y1) in lags.zip(lag_state[start..end].iter_mut()) {
+                    if !ctor && lp.ctor_only {
+                        continue;
+                    }
                     let z = maps.read(buses, ctrl, lp.param, lp.value_slot);
                     if ctor {
                         *y1 = z;

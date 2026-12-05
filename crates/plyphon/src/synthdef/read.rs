@@ -77,9 +77,9 @@ fn rate(rate: scgf::Rate) -> Rate {
 }
 
 fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
-    // Map each control UGen output to its parameter index (and capture the output's rate, so an
-    // `AudioControl`'s audio-rate outputs become audio-rate params, and its place among the surviving
-    // UGens, where it runs), and renumber the surviving UGens.
+    // Map each control UGen output to its parameter index (and capture the UGen's rate, so an
+    // `AudioControl`'s outputs become audio-rate params, and its place among the surviving UGens,
+    // where it runs), and renumber the surviving UGens.
     let mut param_of: HashMap<(u32, u32), u32> = HashMap::new();
     let mut param_rate: HashMap<u32, Rate> = HashMap::new();
     let mut param_trig: HashSet<u32> = HashSet::new();
@@ -89,11 +89,11 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
     let mut next = 0u32;
     for (i, ugen) in def.ugens.iter().enumerate() {
         if is_control(&ugen.name) {
-            for (output, &out_rate) in ugen.outputs.iter().enumerate() {
+            for output in 0..ugen.outputs.len() {
                 let param = ugen.special_index as i64 + output as i64;
                 if param >= 0 {
                     param_of.insert((i as u32, output as u32), param as u32);
-                    param_rate.insert(param as u32, rate(out_rate));
+                    param_rate.insert(param as u32, rate(ugen.rate));
                     param_channel.insert(param as u32, (output as u32, next));
                     if ugen.name == "TrigControl" {
                         param_trig.insert(param as u32);

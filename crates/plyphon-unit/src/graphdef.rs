@@ -39,6 +39,9 @@ pub struct ControlParam {
     pub wire: u32,
     /// Whether this is a `TrigControl`, whose constructor outputs 0.
     pub trig: bool,
+    /// Whether its control UGen runs at scalar or demand rate, which scsynth leaves out of the calc
+    /// list, so only its constructor computes it.
+    pub ctor_only: bool,
 }
 
 /// An audio-rate parameter (`AudioControl`). Its stored value lives in a control wire (`value_slot`,
@@ -69,6 +72,8 @@ pub struct LagParam {
     pub wire: u32,
     /// One-pole coefficient (`exp(ln(0.001) / (lagTime * controlRate))`), precomputed at compile.
     pub b1: f32,
+    /// Whether its `LagControl` runs at scalar or demand rate, so only its constructor computes it.
+    pub ctor_only: bool,
 }
 
 /// The control UGens at one place in a SynthDef's unit order (scsynth's `mUnits`): their params, as
