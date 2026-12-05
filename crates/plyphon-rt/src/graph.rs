@@ -333,9 +333,10 @@ impl Graph {
                 control: pmaps,
                 audio: amaps,
             };
-            // `Control`/`TrigControl`: the mapped value, every tick. `TrigControl_Ctor` outputs 0, so
-            // the constructors read 0 from a trig param (set to its value before the first calc).
-            for cp in def.control_params() {
+            // `Control`/`TrigControl`: the mapped value, every tick, but only in the constructor at
+            // scalar rate. `TrigControl_Ctor` outputs 0, so the constructors read 0 from a trig param
+            // (set to its value before the first calc).
+            for cp in def.control_params().iter().filter(|cp| first || !cp.scalar) {
                 let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
                 ctrl[cp.wire as usize] = if first && cp.trig { 0.0 } else { value };
             }
@@ -465,7 +466,11 @@ impl Graph {
                         control: pmaps,
                         audio: amaps,
                     };
-                    for cp in def.control_params().iter().filter(|cp| cp.trig) {
+                    for cp in def
+                        .control_params()
+                        .iter()
+                        .filter(|cp| cp.trig && !cp.scalar)
+                    {
                         let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
                         ctrl[cp.wire as usize] = value;
                     }

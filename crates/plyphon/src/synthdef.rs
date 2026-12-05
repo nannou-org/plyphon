@@ -49,8 +49,9 @@ pub struct Param {
     pub default: f32,
     /// The rate of the parameter's *output*. `Control` (the default) is an ordinary control; `Audio`
     /// is an `AudioControl` - its value is lifted to an audio wire each block, so it can feed
-    /// audio-rate inputs and read a whole audio bus block through `/n_mapa`. `Scalar`/`Demand` behave
-    /// as `Control`. The `/n_set`/`/n_map`/`/c_get` target (the parameter's stored value) is unaffected.
+    /// audio-rate inputs and read a whole audio bus block through `/n_mapa`. `Scalar` is a `Control.ir`,
+    /// read once when the synth starts. `Demand` behaves as `Control`. The `/n_set`/`/n_map`/`/c_get`
+    /// target (the parameter's stored value) is unaffected.
     pub rate: Rate,
     /// Whether this is a `TrigControl`: its value is seen for exactly the block it is set, then resets
     /// to `0` (scsynth's "output then zero the control").
@@ -337,8 +338,9 @@ impl SynthDef {
                     value_slot,
                     wire,
                     trig: param.is_trig,
+                    scalar: param.rate == Rate::Scalar,
                 });
-                if param.is_trig {
+                if param.is_trig && param.rate != Rate::Scalar {
                     trig_params.push(value_slot);
                 }
             }

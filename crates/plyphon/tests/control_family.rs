@@ -216,15 +216,18 @@ fn lag_control_constructor_zaps_a_huge_start() {
 
 /// `/n_mapa` on a control-rate param reads the first sample of the audio bus each block: here the
 /// input, frame `k` of which is `k / 8`, mapped before block 2. Compiled scsynth's values: `Control`
-/// passes it on, `LagControl` (0.01 s) lags it.
+/// passes it on, `LagControl` (0.01 s) lags it, and a `Control.ir`, which scsynth leaves out of the
+/// calc list (SC_GraphDef.cpp:339-341), keeps what its constructor read.
 #[test]
 fn n_mapa_reads_an_audio_bus_first_sample() {
     let plain = [0.5f32, 0.5, 16.0, 24.0, 32.0, 40.0].map(f32::to_bits);
     let lagged = [
         0x3f000000, 0x3f000000, 0x411d44f9, 0x4192de54, 0x41d48dd0, 0x420a9ccc,
     ];
-    let params = [Param::control("c", 0.5), Param::lag("c", 0.5, 0.01)];
-    for (param, expected) in params.into_iter().zip([plain, lagged]) {
+    let mut ir = Param::control("c", 0.5);
+    ir.rate = Rate::Scalar;
+    let params = [Param::control("c", 0.5), Param::lag("c", 0.5, 0.01), ir];
+    for (param, expected) in params.into_iter().zip([plain, lagged, [0x3f000000; 6]]) {
         let (mut controller, _nrt, mut world) = engine(Options {
             input_channels: 1,
             ..opts()
