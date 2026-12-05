@@ -22,7 +22,8 @@
 //!
 //! OSC handling is strictly control-side; the audio thread is never involved. `/s_new`, `/n_set`,
 //! `/n_setn`, `/n_fill`, `/n_map`, and `/s_get` accept a string control name, resolved against the
-//! node's SynthDef, so the dispatcher tracks which definition each node was created from.
+//! node's SynthDef, so the dispatcher tracks which definition each node was created from. A
+//! `"c<n>"`/`"a<n>"` value in `/s_new`, `/n_set` or `/n_setn` maps the control to bus `n`.
 //!
 //! Commands about the *connection* rather than the engine - `/notify` (a client's per-connection
 //! subscription to node notifications), `/quit`, `/dumpOSC`, `/version` - are deliberately *not*
@@ -74,7 +75,9 @@ pub mod args;
 pub mod encode;
 pub mod score;
 
-pub use args::{bus_index, count_arg, float_arg, index_arg, int_arg, last_blob, map_bus, str_arg};
+pub use args::{
+    bus_index, count_arg, float_arg, index_arg, int_arg, last_blob, map_bus, str_arg, string_bus,
+};
 pub use encode::{
     encode_event, encode_node_info, encode_node_msg, encode_rt_memory, encode_status,
     encode_synced, encode_trigger, node_info_args,
@@ -1516,9 +1519,7 @@ impl OscDispatcher {
                 ));
             }
             for (j, arg) in rest[i..i + count].iter().enumerate() {
-                controller
-                    .set_control(node, start + j, float_arg(arg)?)
-                    .map_err(|_| OscError::QueueFull)?;
+                set_control_arg(controller, node, start + j, arg)?;
             }
             i += count;
         }
@@ -3036,10 +3037,7 @@ impl OscDispatcher {
                 OscType::String(name) => self.resolve_param(controller, node, def_name, name)?,
                 _ => return Err(OscError::BadArguments("control must be an int or string")),
             };
-            let value = float_arg(&args[i + 1])?;
-            controller
-                .set_control(node, index, value)
-                .map_err(|_| OscError::QueueFull)?;
+            set_control_arg(controller, node, index, &args[i + 1])?;
             i += 2;
         }
         Ok(())
@@ -3066,6 +3064,28 @@ impl OscDispatcher {
         def.param_index(name)
             .ok_or_else(|| OscError::UnknownParam(name.to_string()))
     }
+}
+
+/// Set control `index` of `node` to a number, or map it to the bus a `"c<n>"`/`"a<n>"` string names,
+/// as scsynth's `/s_new`, `/n_set` and `/n_setn` do (SC_Graph.cpp:221-232). Any other string is
+/// ignored.
+fn set_control_arg(
+    controller: &mut Controller,
+    node: i32,
+    index: usize,
+    arg: &OscType,
+) -> Result<(), OscError> {
+    let sent = match arg {
+        OscType::String(s) if s.starts_with('c') => {
+            controller.map_control(node, index, string_bus(&s[1..]))
+        }
+        OscType::String(s) if s.starts_with('a') => {
+            controller.map_control_audio(node, index, string_bus(&s[1..]))
+        }
+        OscType::String(_) => Ok(()),
+        arg => controller.set_control(node, index, float_arg(arg)?),
+    };
+    sent.map_err(|_| OscError::QueueFull)
 }
 
 /// Fills one interleaved input block per control block for [`render_osc_score`] (the input buses for

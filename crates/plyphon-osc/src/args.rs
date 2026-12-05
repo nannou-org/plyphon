@@ -28,6 +28,20 @@ pub fn map_bus(arg: &OscType) -> Result<Option<u32>, OscError> {
     Ok(u32::try_from(bus).ok())
 }
 
+/// The bus a `"c<n>"`/`"a<n>"` control value names, from the text after its letter, read as
+/// scsynth's `sc_atoi` does: the leading decimal digits (wrapping past `i32`), or `-1` for no text.
+/// A negative bus means "unmap".
+pub fn string_bus(text: &str) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let digits = text
+        .bytes()
+        .map(|b| b.wrapping_sub(b'0'))
+        .take_while(|&d| d <= 9);
+    u32::try_from(digits.fold(0i32, |n, d| n.wrapping_mul(10).wrapping_add(d as i32))).ok()
+}
+
 /// A non-negative count argument (`/c_setn`, `/n_mapn`).
 pub fn count_arg(arg: Option<&OscType>) -> Result<usize, OscError> {
     let arg = arg.ok_or(OscError::BadArguments("expected a count"))?;

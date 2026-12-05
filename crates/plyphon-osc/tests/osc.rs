@@ -425,6 +425,40 @@ fn n_mapa_dispatches_over_osc() {
     assert!(goertzel(&render(&mut world, SR as usize / 4), 440.0) > 0.01);
 }
 
+#[test]
+fn control_strings_map_buses() {
+    // As scsynth: "a100" maps `freq` to silent audio bus 100, "c3" to control bus 3 at 220 Hz, and a
+    // bare "c" names bus -1 (`sc_atoi("")`), which unmaps it. `/s_new` shares `/n_set`'s values.
+    let (mut d, mut controller, _nrt, mut world) = engine_1ch();
+    start_sine(&mut d, &mut controller);
+    let s = |s: &str| OscType::String(s.to_string());
+    let (node, freq) = (OscType::Int(1000), s("freq"));
+    let c_set = vec![OscType::Int(3), OscType::Float(220.0)];
+    d.apply_bytes(&mut controller, &osc("/c_set", c_set))
+        .expect("/c_set");
+    let steps = [
+        (
+            "/n_set",
+            vec![node.clone(), freq.clone(), s("a100")],
+            440.0,
+            false,
+        ),
+        (
+            "/n_setn",
+            vec![node.clone(), freq.clone(), OscType::Int(1), s("c3")],
+            220.0,
+            true,
+        ),
+        ("/n_set", vec![node, freq, s("c")], 440.0, true),
+    ];
+    for (addr, args, freq, sounding) in steps {
+        d.apply_bytes(&mut controller, &osc(addr, args))
+            .expect(addr);
+        let a = render(&mut world, SR as usize / 4);
+        assert_eq!(goertzel(&a[512..], freq) > 0.01, sounding, "{addr}");
+    }
+}
+
 /// Build a one-channel engine and a dispatcher, returning the controller the host lends per call.
 fn engine_1ch() -> (OscDispatcher, Controller, plyphon::Nrt, plyphon::World) {
     let (controller, nrt, world) = engine(Options {
