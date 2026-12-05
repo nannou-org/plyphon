@@ -54,7 +54,7 @@ impl Unit for Pan2 {
             ctx.ins.control(Self::POS),
             level_or_default(ctx, Self::LEVEL),
         );
-        let input = ctx.ins.audio(Self::IN);
+        let input = ctx.ins.signal(Self::IN);
         for (o, &x) in ctx.outs.audio(0).iter_mut().zip(input) {
             *o = x * left_gain;
         }
@@ -87,7 +87,7 @@ impl Unit for LinPan2 {
         let pan = ctx.ins.control(1) * 0.5 + 0.5;
         let right_gain = level * pan;
         let left_gain = level - right_gain;
-        let input = ctx.ins.audio(0);
+        let input = ctx.ins.signal(0);
         for (o, &x) in ctx.outs.audio(0).iter_mut().zip(input) {
             *o = x * left_gain;
         }
@@ -120,8 +120,8 @@ pub struct Balance2 {
 impl Unit for Balance2 {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let (left_gain, right_gain) = equal_power(ctx.ins.control(2), level_or_default(ctx, 3));
-        let left_in = ctx.ins.audio(0);
-        let right_in = ctx.ins.audio(1);
+        let left_in = ctx.ins.signal(0);
+        let right_in = ctx.ins.signal(1);
         for (o, &x) in ctx.outs.audio(0).iter_mut().zip(left_in) {
             *o = x * left_gain;
         }
@@ -154,8 +154,8 @@ pub struct XFade2 {
 impl Unit for XFade2 {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let (amp_a, amp_b) = equal_power(ctx.ins.control(2), level_or_default(ctx, 3));
-        let a = ctx.ins.audio(0);
-        let b = ctx.ins.audio(1);
+        let a = ctx.ins.signal(0);
+        let b = ctx.ins.signal(1);
         for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(a).zip(b) {
             *o = x * amp_a + y * amp_b;
         }
@@ -185,8 +185,8 @@ pub struct LinXFade2 {
 impl Unit for LinXFade2 {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let amp = ctx.ins.control(2).clamp(-1.0, 1.0) * 0.5 + 0.5;
-        let a = ctx.ins.audio(0);
-        let b = ctx.ins.audio(1);
+        let a = ctx.ins.signal(0);
+        let b = ctx.ins.signal(1);
         for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(a).zip(b) {
             *o = x + amp * (y - x);
         }
@@ -217,8 +217,8 @@ impl Unit for Rotate2 {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let angle = ctx.ins.control(2) * PI;
         let (sint, cost) = (math::sin(angle), math::cos(angle));
-        let x_in = ctx.ins.audio(0);
-        let y_in = ctx.ins.audio(1);
+        let x_in = ctx.ins.signal(0);
+        let y_in = ctx.ins.signal(1);
         // Compute both outputs from the two inputs per sample, then write each channel.
         for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(x_in).zip(y_in) {
             *o = cost * x + sint * y;
@@ -286,7 +286,7 @@ impl Unit for Pan4 {
         let (leftamp, rightamp) = equal_power(xpos, 1.0);
         let (backamp, frontamp) = equal_power(ypos, 1.0);
         let (frontamp, backamp) = (frontamp * level, backamp * level);
-        let input = ins.audio(0);
+        let input = ins.signal(0);
         write_scaled(&mut ctx.outs, 0, input, leftamp * frontamp);
         write_scaled(&mut ctx.outs, 1, input, rightamp * frontamp);
         write_scaled(&mut ctx.outs, 2, input, leftamp * backamp);
@@ -323,7 +323,7 @@ impl Unit for PanB {
         let level = ins.control(3);
         let (sina, cosa) = (-math::sin(a), math::cos(a));
         let (sinb, cosb) = (math::sin(e), math::cos(e));
-        let input = ins.audio(0);
+        let input = ins.signal(0);
         write_scaled(&mut ctx.outs, 0, input, FRAC_1_SQRT_2 * level);
         write_scaled(&mut ctx.outs, 1, input, cosa * cosb * level);
         write_scaled(&mut ctx.outs, 2, input, sina * cosb * level);
@@ -358,7 +358,7 @@ impl Unit for PanB2 {
         let a = PI * ins.control(1);
         let level = ins.control(2);
         let (sina, cosa) = (-math::sin(a), math::cos(a));
-        let input = ins.audio(0);
+        let input = ins.signal(0);
         write_scaled(&mut ctx.outs, 0, input, FRAC_1_SQRT_2 * level);
         write_scaled(&mut ctx.outs, 1, input, cosa * level);
         write_scaled(&mut ctx.outs, 2, input, sina * level);
@@ -394,8 +394,8 @@ impl Unit for BiPanB2 {
         let level = ins.control(3);
         let (sina, cosa) = (-math::sin(a), math::cos(a));
         let (w_amp, x_amp, y_amp) = (FRAC_1_SQRT_2 * level, cosa * level, sina * level);
-        let in_a = ins.audio(0);
-        let in_b = ins.audio(1);
+        let in_a = ins.signal(0);
+        let in_b = ins.signal(1);
         for (o, (&a, &b)) in ctx.outs.audio(0).iter_mut().zip(in_a.iter().zip(in_b)) {
             *o = (a + b) * w_amp;
         }
@@ -453,9 +453,9 @@ impl Unit for DecodeB2 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let ins = ctx.ins;
-        let w_in = ins.audio(0);
-        let x_in = ins.audio(1);
-        let y_in = ins.audio(2);
+        let w_in = ins.signal(0);
+        let x_in = ins.signal(1);
+        let y_in = ins.signal(2);
         let (cosa, sina, w_amp) = (self.cosa, self.sina, self.w_amp);
         let (mut x_amp, mut y_amp) = (self.x0, self.y0);
         for ch in 0..self.num_channels as usize {
@@ -510,7 +510,7 @@ impl Unit for PanAz {
         let range = num as f32 * rwidth;
         let rrange = if range > 0.0 { 1.0 / range } else { 0.0 };
         let pos = ins.control(1) * 0.5 * num as f32 + width * 0.5 + orientation;
-        let input = ins.audio(0);
+        let input = ins.signal(0);
         for ch in 0..num {
             let mut chanpos = (pos - ch as f32) * rwidth;
             chanpos -= range * math::floor(rrange * chanpos);
