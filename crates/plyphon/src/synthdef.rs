@@ -19,23 +19,24 @@ use plyphon_dsp::math;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_unit::error::BuildError;
 use plyphon_unit::graphdef::{
-    AudioParam, ConstructorUnit, GraphDef, LagParam, OutputWire, UnitVtbl, build_layout,
+    AudioParam, ConstructorUnit, ControlParam, GraphDef, LagParam, OutputWire, UnitVtbl,
+    build_layout,
 };
 use plyphon_unit::unit::demand::{BuiltDemandUnit, DemandVtbl, MAX_DEMAND_DEPTH, MAX_DEMAND_STATE};
 use plyphon_unit::unit::registry::{BuildContext, UnitRegistry};
 use plyphon_unit::unit::{BuiltUnit, InputSource};
 
 /// `ln(0.001)` - scsynth's -60 dB decay target for lag coefficients.
-const LOG001: f32 = -6.907_755;
+const LOG001: f64 = -6.907_755_278_982_137;
 
 /// A `LagControl` one-pole coefficient: the per-control-block multiplier that decays to 0.001 of a
-/// step over `lag` seconds (`0` - immediate - for a non-positive lag). scsynth computes this from the
-/// *control* rate, since the lag updates once per block.
-fn lag_coef(lag: f32, control_rate: f32) -> f32 {
-    if lag > 0.0 {
-        math::exp(LOG001 / (lag * control_rate))
-    } else {
+/// step over `lag` seconds. As scsynth's `LagControl_Ctor`, it is computed in double precision from
+/// the World's control rate, and is `0` (immediate) only for a zero lag.
+fn lag_coef(lag: f32, control_rate: f64) -> f32 {
+    if lag == 0.0 {
         0.0
+    } else {
+        math::exp(LOG001 / (lag as f64 * control_rate)) as f32
     }
 }
 
@@ -48,8 +49,8 @@ pub struct Param {
     pub default: f32,
     /// The rate of the parameter's *output*. `Control` (the default) is an ordinary control; `Audio`
     /// is an `AudioControl` - its value is lifted to an audio wire each block, so it can feed
-    /// audio-rate inputs and be mapped to an audio bus with `/n_mapa`. `Scalar`/`Demand` behave as
-    /// `Control`. The `/n_set`/`/n_map`/`/c_get` target (the parameter's stored value) is unaffected.
+    /// audio-rate inputs and read a whole audio bus block through `/n_mapa`. `Scalar`/`Demand` behave
+    /// as `Control`. The `/n_set`/`/n_map`/`/c_get` target (the parameter's stored value) is unaffected.
     pub rate: Rate,
     /// Whether this is a `TrigControl`: its value is seen for exactly the block it is set, then resets
     /// to `0` (scsynth's "output then zero the control").
@@ -71,8 +72,8 @@ impl Param {
         }
     }
 
-    /// An audio-rate parameter (`AudioControl`): its value feeds audio-rate inputs and can be mapped
-    /// to an audio bus with `/n_mapa`.
+    /// An audio-rate parameter (`AudioControl`): its value feeds audio-rate inputs and can read a
+    /// whole audio bus block through `/n_mapa`.
     pub fn audio(name: impl Into<String>, default: f32) -> Self {
         Param {
             name: name.into(),
@@ -284,18 +285,20 @@ impl SynthDef {
         }
         let num_local_channels = local_in_channels.unwrap_or(0);
 
-        // Resolve each parameter. Every param's value lives in its control wire (`p`, the
-        // `/n_set`/`/n_map`/`control_value` target). A *control* param's output is that wire directly;
-        // an *audio* param (`AudioControl`) outputs an audio wire lifted from the value each block; a
-        // *lagged* param (`LagControl`) outputs a separate control wire, one-poled from the value. A
-        // *trig* param (`TrigControl`) outputs its value slot but is zeroed after the block.
+        // Resolve each parameter. Every param's value lives in its control wire (`p`, the `/n_set`
+        // and `control_value` target, scsynth's `mControls`), and its output in a wire of its own,
+        // written from the value or the bus the param is mapped to. A *control* param outputs a
+        // control wire; an *audio* param (`AudioControl`) an audio wire lifted from the value each
+        // block; a *lagged* param (`LagControl`) a control wire one-poled from the value. A *trig*
+        // param's (`TrigControl`) value is zeroed after each block.
         let mut num_audio_wires = 0u32;
         let mut num_control_wires = num_params as u32;
         let mut param_source: Vec<InputSource> = Vec::with_capacity(num_params);
+        let mut control_params: Vec<ControlParam> = Vec::new();
         let mut audio_params: Vec<AudioParam> = Vec::new();
         let mut trig_params: Vec<u32> = Vec::new();
         let mut lag_params: Vec<LagParam> = Vec::new();
-        let control_rate = control.sample_rate as f32;
+        let control_rate = control.sample_rate;
         for (p, param) in self.params.iter().enumerate() {
             let value_slot = param_wires[p];
             if param.rate == Rate::Audio {
@@ -312,12 +315,20 @@ impl SynthDef {
                 num_control_wires += 1;
                 param_source.push(InputSource::Control(wire));
                 lag_params.push(LagParam {
+                    param: p as u32,
                     value_slot,
                     wire,
                     b1: lag_coef(lag, control_rate),
                 });
             } else {
-                param_source.push(InputSource::Control(value_slot));
+                let wire = num_control_wires;
+                num_control_wires += 1;
+                param_source.push(InputSource::Control(wire));
+                control_params.push(ControlParam {
+                    param: p as u32,
+                    value_slot,
+                    wire,
+                });
                 if param.is_trig {
                     trig_params.push(value_slot);
                 }
@@ -546,6 +557,7 @@ impl SynthDef {
             num_local_channels,
             num_local_bufs,
             lag_params.len(),
+            audio_params.len(),
             block_size,
         );
         let mut state_image = vec![0u8; layout.state.len];
@@ -645,6 +657,7 @@ impl SynthDef {
             demand_state_image.into_boxed_slice(),
             control_defaults.into_boxed_slice(),
             param_wires.into_boxed_slice(),
+            control_params.into_boxed_slice(),
             audio_params.into_boxed_slice(),
             trig_params.into_boxed_slice(),
             lag_params.into_boxed_slice(),

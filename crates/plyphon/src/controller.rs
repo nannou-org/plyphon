@@ -518,7 +518,8 @@ impl Controller {
         self.send(Command::AddGroup { id, target, action })
     }
 
-    /// Set control parameter `param` of node `node` to `value`.
+    /// Set control parameter `param` of node `node` to `value`, unmapping it from any bus (scsynth's
+    /// `/n_set`).
     pub fn set_control(&mut self, node: i32, param: usize, value: f32) -> Result<(), QueueFull> {
         self.send(Command::SetControl { node, param, value })
     }
@@ -563,9 +564,9 @@ impl Controller {
         Ok(())
     }
 
-    /// Map audio-rate parameter `param` of node `node` to audio `bus`, or unmap it with `None`
-    /// (scsynth's `/n_mapa`). While mapped, the parameter's audio wire takes the bus each block. Only
-    /// meaningful for an `AudioControl` parameter.
+    /// Map control parameter `param` of node `node` to audio `bus`, or unmap it with `None`
+    /// (scsynth's `/n_mapa`). While mapped, an `AudioControl` parameter reads the bus's block and any
+    /// other parameter its first sample, each block.
     pub fn map_control_audio(
         &mut self,
         node: i32,
@@ -575,7 +576,7 @@ impl Controller {
         self.send(Command::MapControlAudio { node, param, bus })
     }
 
-    /// Map `count` consecutive audio-rate parameters of `node` (from `param`) to consecutive audio
+    /// Map `count` consecutive control parameters of `node` (from `param`) to consecutive audio
     /// buses (from `bus`), or unmap them all with `None` (scsynth's `/n_mapan`).
     pub fn map_control_audio_n(
         &mut self,

@@ -398,63 +398,31 @@ fn maps_and_sets_control_buses_over_osc() {
 
 #[test]
 fn n_mapa_dispatches_over_osc() {
-    // `/n_mapa`/`/n_mapan` on a control parameter are no-ops, but must parse and dispatch cleanly -
-    // this guards the dispatch entries and handlers. (The audio-bus behaviour is covered by the
-    // `audio_control` integration test.)
-    let (mut controller, _nrt, mut world) = engine(Options {
-        sample_rate: SR as f64,
-        output_channels: 1,
-        ..Options::default()
-    });
-    let mut dispatcher = OscDispatcher::new();
-    dispatcher
-        .apply_bytes(
-            &mut controller,
-            &osc("/d_recv", vec![OscType::Blob(sine_scgf())]),
-        )
-        .expect("/d_recv");
-    dispatcher
-        .apply_bytes(
-            &mut controller,
-            &osc(
-                "/s_new",
-                vec![
-                    OscType::String("sine".to_string()),
-                    OscType::Int(1000),
-                    OscType::Int(1),
-                    OscType::Int(ROOT_GROUP_ID),
-                ],
-            ),
-        )
-        .expect("/s_new");
-    dispatcher
-        .apply_bytes(
-            &mut controller,
-            &osc(
-                "/n_mapa",
-                vec![
-                    OscType::Int(1000),
-                    OscType::String("freq".to_string()),
-                    OscType::Int(0),
-                ],
-            ),
-        )
-        .expect("/n_mapa");
-    dispatcher
-        .apply_bytes(
-            &mut controller,
-            &osc(
-                "/n_mapan",
-                vec![
-                    OscType::Int(1000),
-                    OscType::String("freq".to_string()),
-                    OscType::Int(0),
-                    OscType::Int(1),
-                ],
-            ),
-        )
+    // `/n_mapa` maps the control-rate `freq` to an audio bus, whose first sample it then reads each
+    // block, as scsynth does: silent bus 100 here, so the sine stops. `/n_mapan` with bus -1 unmaps
+    // it back to its 440 Hz value.
+    let (mut d, mut controller, _nrt, mut world) = engine_1ch();
+    start_sine(&mut d, &mut controller);
+    let freq = || OscType::String("freq".to_string());
+    d.apply_bytes(
+        &mut controller,
+        &osc(
+            "/n_mapa",
+            vec![OscType::Int(1000), freq(), OscType::Int(100)],
+        ),
+    )
+    .expect("/n_mapa");
+    assert!(render(&mut world, 512).iter().all(|&s| s == 0.0));
+    let unmap = vec![
+        OscType::Int(1000),
+        freq(),
+        OscType::Int(-1),
+        OscType::Int(1),
+    ];
+    d.apply_bytes(&mut controller, &osc("/n_mapan", unmap))
         .expect("/n_mapan");
-    let _ = render(&mut world, 64);
+    let _ = render(&mut world, 512);
+    assert!(goertzel(&render(&mut world, SR as usize / 4), 440.0) > 0.01);
 }
 
 /// Build a one-channel engine and a dispatcher, returning the controller the host lends per call.

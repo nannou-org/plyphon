@@ -1,5 +1,6 @@
-//! The control family: `TrigControl` (a `/n_set` is seen for one block then resets to 0) and (later)
-//! `LagControl`. The value is observed by routing the param through `DC.ar` to the output.
+//! The control family: `TrigControl` (a `/n_set` is seen for one block then resets to 0),
+//! `LagControl` and controls read through `/n_mapa`. The value is observed by routing the param
+//! through `DC.ar` to the output.
 
 use plyphon::{
     AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
@@ -81,19 +82,17 @@ fn trig_control_default_fires_on_first_block() {
 fn lag_control_dezippers_a_step() {
     let (mut controller, _nrt, mut world) = engine(opts());
     let lag = 0.01; // seconds
-    controller.add_synthdef(def("lag", Param::lag("f", 0.0, lag)));
+    controller.add_synthdef(def("lag", Param::lag("f", 1.0, lag)));
     let node = controller
         .synth_new("lag", ROOT_GROUP_ID, AddAction::Tail)
         .unwrap();
 
-    assert_eq!(one(&mut world), 0.0, "holds at the seeded default");
-    controller.set_control(node, 0, 1.0).unwrap();
-    // First block after the step: a partial one-pole move, not the full target.
+    assert_eq!(one(&mut world), 1.0, "holds at the seeded default");
+    controller.set_control(node, 0, 0.0).unwrap();
+    // First block after the step: a partial one-pole move to `b1`, which scsynth computes in double
+    // precision (compiled scsynth's bits).
     let first = one(&mut world);
-    assert!(
-        first > 0.0 && first < 0.95,
-        "de-zippers, not instant: got {first}"
-    );
+    assert_eq!(first.to_bits(), 0x3ecbd4b4, "de-zippers, not instant");
     // After ~lag seconds (lag * controlRate blocks) it settles to within 0.1% - the -60 dB target.
     // This also confirms the coefficient uses the *control* rate: at audio rate it would barely move
     // over the same span.
@@ -104,7 +103,7 @@ fn lag_control_dezippers_a_step() {
         last = one(&mut world);
     }
     assert!(
-        last > 0.99,
+        last < 0.01,
         "settles toward the target after the lag time: got {last}"
     );
 }
@@ -170,4 +169,65 @@ fn lag_control_settles_to_exact_zero() {
     }
     assert_eq!(last, 0.0, "settles to exactly 0 soon after five lag times");
     assert_eq!(one(&mut world), 0.0, "and stays there");
+}
+
+/// A reblocked `LagControl` steps once per World block, on its first tick (compiled scsynth's bits).
+#[test]
+fn reblocked_lag_control_steps_once_per_world_block() {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    controller.add_synthdef_reblocked(def("lag16", Param::lag("f", 0.0, 0.01)), 16);
+    let node = controller
+        .synth_new("lag16", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    one(&mut world);
+    controller.set_control(node, 0, 1.0).unwrap();
+    let mut buf = [0.0f32; BLOCK];
+    world.fill(&mut buf, 1);
+    assert!(buf.iter().all(|s| s.to_bits() == 0x3f1a15a6), "{buf:?}");
+}
+
+/// `LagControl_Ctor` takes a step of its own, which zaps a start of 1e15 or more to 0, so the first
+/// block steps up from 0 (compiled scsynth's bits).
+#[test]
+fn lag_control_constructor_zaps_a_huge_start() {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    controller.add_synthdef(def("huge", Param::lag("f", 2e15, 1.0)));
+    controller
+        .synth_new("huge", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let firsts = [one(&mut world), one(&mut world)].map(f32::to_bits);
+    assert_eq!(firsts, [0x55856980, 0x5604cd00]);
+}
+
+/// `/n_mapa` on a control-rate param reads the first sample of the audio bus each block: here the
+/// input, frame `k` of which is `k / 8`, mapped before block 2. Compiled scsynth's values: `Control`
+/// passes it on, `LagControl` (0.01 s) lags it.
+#[test]
+fn n_mapa_reads_an_audio_bus_first_sample() {
+    let plain = [0.5f32, 0.5, 16.0, 24.0, 32.0, 40.0].map(f32::to_bits);
+    let lagged = [
+        0x3f000000, 0x3f000000, 0x411d44f9, 0x4192de54, 0x41d48dd0, 0x420a9ccc,
+    ];
+    let params = [Param::control("c", 0.5), Param::lag("c", 0.5, 0.01)];
+    for (param, expected) in params.into_iter().zip([plain, lagged]) {
+        let (mut controller, _nrt, mut world) = engine(Options {
+            input_channels: 1,
+            ..opts()
+        });
+        controller.add_synthdef(def("mapa", param));
+        let node = controller
+            .synth_new("mapa", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let mut out = [0.0f32; BLOCK];
+        let mut firsts = vec![];
+        for b in 0..6 {
+            if b == 2 {
+                controller.map_control_audio(node, 0, Some(1)).unwrap();
+            }
+            let input: Vec<f32> = (0..BLOCK).map(|k| (b * BLOCK + k) as f32 / 8.0).collect();
+            world.fill_duplex(&mut out, 1, &input, 1);
+            firsts.push(out[0].to_bits());
+        }
+        assert_eq!(firsts, expected);
+    }
 }
