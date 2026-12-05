@@ -485,12 +485,21 @@ fn delay1_and_delay2_pass_signal_transparently() {
     }
 }
 
+/// A unit, its two parameter values, its input codes, its constants and its expected bits.
+type Row = (
+    &'static str,
+    [f32; 2],
+    &'static str,
+    &'static [f32],
+    [u32; 20],
+);
+
 /// Samples 0, 1, 31 and 63 of blocks 0-3 at audio rate, then blocks 0-3 at control rate, from
 /// scsynth compiled at ad64eee. Each input is coded: `s` the signal `(k % 7 - 3) / 10` at frame `k`
 /// (`A2K` of it at control rate), `p` a control taking the second value from block 2, `c` the next
 /// constant.
 #[rustfmt::skip]
-const SCSYNTH: [(&str, [f32; 2], &str, &[f32], [u32; 20]); 2] = [
+const SCSYNTH: [Row; 9] = [
     ("APF", [1000.0, 2000.0], "spc", &[0.9], [
         0xbe99999a, 0xbee2d0e5, 0x3f91ced5, 0xbf2dd0e7, 0xbf1c8f26, 0xbf8721d6, 0xbf143545,
         0x3eac02d0, 0x3eb01e5a, 0x3eb8bfd8, 0xbe3f0c2a, 0x3ed26a50, 0x3f4e6796, 0x3fc016dc,
@@ -500,6 +509,41 @@ const SCSYNTH: [(&str, [f32; 2], &str, &[f32], [u32; 20]); 2] = [
         0xbe99999a, 0xbe8eeeef, 0x00000000, 0x3e066667, 0x3df77778, 0x3de22222, 0x3dcccccd,
         0x3df77778, 0x3de22222, 0x3dcccccd, 0x3e4ccccd, 0x3e577778, 0x3e4ccccd, 0x3e422222,
         0x3e777778, 0x3e4ccccd, 0xbe99999a, 0xbe4ccccd, 0xbdcccccd, 0x00000000,
+    ]),
+    ("Formlet", [1000.0, 2000.0], "spcc", &[0.005, 0.05], [
+        0xbb7c6440, 0xbc77af6b, 0x3e067de9, 0x3dc84ec7, 0x3e087056, 0x3e23795d, 0xbe8060d3,
+        0x3e07a319, 0x3dd61adc, 0x3d915eeb, 0x3e8d3f0e, 0x3dcea188, 0x3ca5f829, 0xbd7fce99,
+        0xbe8ac5c2, 0x3e2a76b1, 0x3d6c3034, 0x3d6c42da, 0xbd80c2bc, 0xbd42368c,
+    ]),
+    ("MidEQ", [1000.0, 2000.0], "spcc", &[0.3, 6.0], [
+        0xbea24513, 0xbe66e55f, 0xbaba1ef6, 0xbe927c2b, 0xbe482d59, 0xbdce5510, 0x3db8645d,
+        0xbe4bdee1, 0xbdd7965f, 0xbbeea07a, 0x3e4ff19c, 0xbde87bc2, 0xbc8a7158, 0x3db5777f,
+        0x3ea4c051, 0xbc8d1fb9, 0xbef0afb1, 0xbe4abece, 0xbd17397f, 0xc0e41688,
+    ]),
+    ("FOS", [0.5, 1.0], "spcc", &[0.25, 0.5], [
+        0xbe99999a, 0xbea66667, 0xbde4fd2e, 0x3d63605b, 0xbe16c728, 0xbe31c9fb, 0xbbc18307,
+        0xbe16c728, 0xbe31c9fb, 0xbde6c728, 0x3e340b4a, 0xbe913f4c, 0xbe2bbde2, 0x3c843baa,
+        0x3eeeddbc, 0xbe2bbde2, 0xbe99999a, 0xbea66667, 0xbed66667, 0xbe700000,
+    ]),
+    ("FOS", [0.0, 0.0], "ssss", &[], [
+        0x3e1cac09, 0x3d96bb99, 0x00000000, 0x3c57492a, 0x3dd8340a, 0x3ca8f2d3, 0x3c23d70b,
+        0x3dd8340a, 0x3ca8f2d3, 0x00000000, 0x3d83126f, 0x3ca8f2d3, 0x00000000, 0x3c23d70b,
+        0x3e3404eb, 0x00000000, 0x3e1cac09, 0x3d96bb99, 0x3cc66906, 0x00000000,
+    ]),
+    ("SOS", [0.5, 1.0], "spcccc", &[0.25, 0.125, 0.5, -0.25], [
+        0xbe99999a, 0xbea66667, 0xbe003b43, 0x3d54351a, 0xbe3cae6a, 0xbe786754, 0x3d118a68,
+        0xbe3cae6a, 0xbe786754, 0xbe003b43, 0x3e76d5ee, 0xbebc514b, 0xbe0f0bdc, 0x3de078a3,
+        0x3efc23f1, 0xbe0f0bdc, 0xbe99999a, 0xbea66667, 0xbe9ccccd, 0xbda00000,
+    ]),
+    ("SOS", [0.0, 0.0], "ssssss", &[], [
+        0x3e1cac09, 0x3df9096c, 0x00000000, 0xbd1f9c85, 0x3d5e74b0, 0x3d8f4d49, 0x3bcf6ac2,
+        0x3d5e74b0, 0x3d8f4d49, 0x00000000, 0x3d816e9b, 0x3d8f4d49, 0x00000000, 0x3bcf6ac2,
+        0x3e5a5b34, 0x00000000, 0x3e1cac09, 0x3df9096c, 0x3d1a804a, 0x00000000,
+    ]),
+    ("MoogFF", [5.0, 2.0], "scpc", &[1000.0, 0.0], [
+        0xb8193e8d, 0xb921a117, 0x3b7004b9, 0xbc7ffc8c, 0xbc841b11, 0xbc858463, 0x3c44d8d8,
+        0x3b6876e4, 0x3bb8a976, 0x3bfa7fbf, 0xbc68364e, 0x3c370b63, 0x3c30a252, 0x3c27c7f8,
+        0xbba7314f, 0x3af6d9c9, 0xbd9df4ed, 0xbd6885a5, 0xba719688, 0xbc9fae43,
     ]),
 ];
 
@@ -566,11 +610,17 @@ fn hpz1_kr_reads_a_control_rate_input() {
     let unit =
         |name, rate, unit| UnitSpec::new(name, rate, vec![InputRef::Unit { unit, output: 0 }], 1);
     let (hpz1, dc) = (unit("HPZ1", Rate::Control, 0), unit("DC", Rate::Audio, 1));
-    let units = vec![
+    let mut units = vec![
         UnitSpec::new("Line", Rate::Control, line, 1),
         hpz1,
         dc,
         out(2),
     ];
-    assert!(run(units).iter().all(|&s| s == 0.5));
+    assert!(run(units.clone()).iter().all(|&s| s == 0.5));
+    // `FOS.kr(x, 1, -1, 0)` differences it to 1 (compiled scsynth's `FOS_next_1`).
+    units[1].name = "FOS".to_string();
+    units[1]
+        .inputs
+        .extend([1.0, -1.0, 0.0].map(InputRef::Constant));
+    assert!(run(units).iter().all(|&s| s == 1.0));
 }
