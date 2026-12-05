@@ -18,7 +18,8 @@
 //! engine is identical on native and web; the cpal output plumbing lives in [`example_audio`].
 
 use plyphon::{
-    AddAction, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec, World,
+    engine,
 };
 
 /// Pitch of the plucked ping (Hz).
@@ -111,7 +112,7 @@ fn build(sample_rate: f32, channels: usize) -> World {
             // 3: dry = SinOsc * env.
             binop(OP_MUL, 0, 2),
             // 4: LocalIn.ar(1) - last block's wet signal (the one-block feedback delay).
-            UnitSpec::new("LocalIn", Rate::Audio, vec![], 1),
+            UnitSpec::new("LocalIn", Rate::Audio, vec![InputRef::Constant(0.0)], 1),
             // 5: fb = LocalIn * FEEDBACK.
             UnitSpec::new(
                 "MulAdd",
@@ -160,7 +161,13 @@ fn build(sample_rate: f32, channels: usize) -> World {
             UnitSpec::new("Out", Rate::Audio, out_inputs, 0),
         ],
     };
-    controller.add_synthdef(def);
+    // One local audio bus channel, as sclang declares for `LocalIn.ar(1)`.
+    let num_local_audio_bus_channels = 1;
+    let header = SynthDefHeader {
+        num_local_audio_bus_channels,
+        ..Default::default()
+    };
+    controller.add_synthdef_header(def, header);
     let _ = controller.synth_new("echo", ROOT_GROUP_ID, AddAction::Tail);
 
     // The synth plays forever and never frees, so there is no NRT cleanup: drop the `Controller`

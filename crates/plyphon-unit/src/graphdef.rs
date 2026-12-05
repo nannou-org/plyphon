@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use bytemuck::{Pod, Zeroable};
 
 use crate::unit::demand::DemandVtbl;
-use crate::unit::{AllocFn, InitFn, InputSource, LocalBufShapeFn, ProcessFn};
+use crate::unit::{AllocFn, InitFn, InputSource, LocalBufRequestFn, ProcessFn};
 use plyphon_dsp::rate::{Rate, RateInfo};
 
 /// Where a unit output is published: an audio wire (a full block in the World's shared wire scratch)
@@ -129,9 +129,10 @@ pub struct UnitVtbl {
     /// The value written to every output once this unit's allocation fails (see
     /// [`BuiltUnit::cleared_output`](crate::unit::BuiltUnit::cleared_output)).
     pub cleared_output: f32,
-    /// For a `LocalBuf`: its declaration index and the function reading its shape from its inputs,
-    /// so the synth can append its storage on the first block. `None` for every other unit.
-    pub local_buf: Option<(u32, LocalBufShapeFn)>,
+    /// For a `LocalBuf`: its place among the def's `LocalBuf`s and the function reading the buffer
+    /// it allocates from its inputs, so the synth can append the storage on the first block. `None`
+    /// for every other unit.
+    pub local_buf: Option<(u32, LocalBufRequestFn)>,
     /// Resolved input sources, in order.
     pub inputs: Box<[InputSource]>,
     /// Where each output is published.
@@ -163,11 +164,11 @@ pub struct AudioParamState {
     pub age: u32,
 }
 
-/// One graph-local buffer's (a `LocalBuf`'s) record in a synth's block, indexed by declaration
-/// order. Filled on the synth's first block, when the `LocalBuf` reads its shape from its inputs
-/// and its storage is appended to the block's `local_bufs` span - scsynth's `SndBuf` in
-/// `parent->mLocalSndBufs`. A local buffer's number as seen by consumers is `buffer-table capacity
-/// + index` (scsynth's `world->mNumSndBufs + i`), and its sample rate is the graph's audio rate.
+/// One local buffer's record in a synth's block, indexed by local buffer number - scsynth's
+/// `SndBuf` in `parent->mLocalSndBufs`. Filled on the synth's first block, when the `LocalBuf`
+/// naming it reads its shape from its inputs and its storage is appended to the block's
+/// `local_bufs` span. A local buffer's number as seen by consumers is `buffer-table capacity +
+/// index` (scsynth's `world->mNumSndBufs + i`), and its sample rate is the graph's audio rate.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct LocalBufMeta {
@@ -180,9 +181,9 @@ pub struct LocalBufMeta {
     pub frames: u32,
     /// Offset in `f32` samples within the block's `local_bufs` span.
     pub offset: u32,
-    /// `1` once the storage exists; `0` before the `LocalBuf` has started, or if its allocation
-    /// failed.
-    pub live: u32,
+    /// `0` while the buffer has no storage, else one more than the place of the `LocalBuf` that
+    /// allocated it.
+    pub owner: u32,
 }
 
 /// A byte sub-range within the per-graph pool block.
@@ -207,11 +208,10 @@ impl Span {
 ///
 /// Laid out so every span is correctly aligned given a 64-byte-aligned block base: the two state
 /// arenas (alignment up to 8, for `f64` state) come first, then the 8-byte-aligned `aux` arena, then
-/// the 4-byte-aligned `f32` control
-/// wires, `u32` param maps, `u32` done flags, the `f32` local feedback bus, the local-buffer
-/// records, the `u32` audio-bus maps, the `f32` lag state, and last the `f32` local-buffer samples
-/// (which grow at synth start).
-/// The spans are contiguous, hence disjoint - so `get_disjoint_mut` over
+/// the 4-byte-aligned `f32` control wires, `u32` param maps, `u32` done flags, the 8-byte-aligned
+/// `u64` local bus stamps, the `f32` local buses, the local-buffer records, the `u32` audio-bus
+/// maps, the `f32` lag state, and last the `f32` local-buffer samples (which grow at synth start).
+/// The spans are contiguous but for that alignment, hence disjoint - so `get_disjoint_mut` over
 /// them never fails, and the `bytemuck` casts never hit an alignment error. The calc-unit and
 /// demand-unit state are *separate* spans so the audio thread can hold a calc unit's `&mut` state
 /// slot and the `&mut` demand arena at once (the latter is pulled re-entrantly while the former runs).
@@ -238,13 +238,17 @@ pub struct BlockLayout {
     /// done-watching units (`Done`/`FreeSelfWhenDone`/`PauseSelfWhenDone`). One slot per calc unit,
     /// indexed by calc-unit position in [`GraphDef::units`].
     pub done_flags: Span,
-    /// Per-synth local feedback bus (`f32`, channel-major: `num_local_channels * block_size`) -
-    /// scsynth's `LocalIn`/`LocalOut` private buffer. Persists across blocks (never cleared), so a
-    /// `LocalIn` reads the value the `LocalOut` wrote last block (a one-block feedback delay). Empty
-    /// when the def has no `LocalIn`/`LocalOut`.
-    pub local: Span,
-    /// One [`LocalBufMeta`] per graph-local buffer (`LocalBuf`), indexed by declaration order.
-    /// Empty when the def has no `LocalBuf`.
+    /// The synth's local bus stamps (`u64`): when a `LocalOut` last wrote each audio channel, then
+    /// each control channel - scsynth's `mLocalAudioBusTouched` and `mLocalControlBusTouched`, plus
+    /// one, so a zeroed stamp is their initial `-1`.
+    pub local_touched: Span,
+    /// The synth's local audio bus (`f32`, channel-major: `channels * block_size`) - scsynth's
+    /// `mLocalAudioBus`.
+    pub local_audio: Span,
+    /// The synth's local control bus (`f32`) - scsynth's `mLocalControlBus`.
+    pub local_control: Span,
+    /// One [`LocalBufMeta`] per local buffer, indexed by local buffer number. Empty when the def
+    /// declares none.
     pub local_buf_meta: Span,
     /// Per-parameter audio-bus map (`u32`; `u32::MAX` = unmapped) for `/n_mapa`. At most one of a
     /// parameter's two maps is set.
@@ -316,7 +320,7 @@ pub struct GraphDef {
     param_slots: Box<[ParamSlot]>,
     /// The named controls, by first param.
     param_specs: Box<[ParamSpec]>,
-    /// Number of graph-local buffers (`LocalBuf`) the def declares.
+    /// Number of local buffers the def declares.
     num_local_bufs: usize,
     /// Number of units that allocate from the engine's pool at synth start (the length of each
     /// instance's allocation table).
@@ -459,7 +463,7 @@ impl GraphDef {
         (channel < spec.num_channels as usize).then(|| spec.index as usize + channel)
     }
 
-    /// Number of graph-local buffers (`LocalBuf`) the def declares.
+    /// Number of local buffers the def declares.
     pub fn num_local_bufs(&self) -> usize {
         self.num_local_bufs
     }
@@ -517,7 +521,8 @@ pub fn build_layout(
     aux_slots: &[(usize, usize)],
     num_control_wires: usize,
     num_params: usize,
-    num_local_channels: usize,
+    num_local_audio_channels: usize,
+    num_local_control_channels: usize,
     num_local_bufs: usize,
     num_lag_params: usize,
     num_audio_params: usize,
@@ -566,15 +571,22 @@ pub fn build_layout(
         off: pmaps.off + pmaps.len,
         len: state_slots.len() * 4,
     };
-    // The per-synth local feedback bus: `num_local_channels * block_size` `f32`s, channel-major,
-    // 4-byte-aligned after the done flags.
-    let local = Span {
-        off: done_flags.off + done_flags.len,
-        len: num_local_channels * block_size * 4,
+    // The local bus stamps, 8-aligned after the done flags, then the audio and control buses.
+    let local_touched = Span {
+        off: align_up(done_flags.off + done_flags.len, 8),
+        len: (num_local_audio_channels + num_local_control_channels) * 8,
     };
-    // One `LocalBufMeta` per graph-local buffer (`LocalBuf`), `u32`-aligned after the local bus.
+    let local_audio = Span {
+        off: local_touched.off + local_touched.len,
+        len: num_local_audio_channels * block_size * 4,
+    };
+    let local_control = Span {
+        off: local_audio.off + local_audio.len,
+        len: num_local_control_channels * 4,
+    };
+    // One `LocalBufMeta` per local buffer, `u32`-aligned after the local buses.
     let local_buf_meta = Span {
-        off: local.off + local.len,
+        off: local_control.off + local_control.len,
         len: num_local_bufs * core::mem::size_of::<LocalBufMeta>(),
     };
     // One `u32` audio-bus map per parameter (`/n_mapa`), `u32`-aligned after the local buffers.
@@ -607,7 +619,9 @@ pub fn build_layout(
             control,
             pmaps,
             done_flags,
-            local,
+            local_touched,
+            local_audio,
+            local_control,
             local_buf_meta,
             amaps,
             lag_state,
@@ -629,7 +643,7 @@ mod tests {
     /// and the per-unit aux offsets. Everything but `aux_slots` is held fixed.
     fn layout(aux_slots: &[(usize, usize)]) -> (super::BlockLayout, alloc::vec::Vec<usize>) {
         let (l, _state, _demand, aux) =
-            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 64);
+            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 0, 64);
         (l, aux)
     }
 

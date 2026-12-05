@@ -15,7 +15,8 @@
 //! Requires the default `fft` feature.
 
 use plyphon::{
-    AddAction, Buffer, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, Buffer, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec,
+    World, engine,
 };
 
 const SR: f64 = 48_000.0;
@@ -506,7 +507,14 @@ fn trigger_outputs(
         .buffer_set(3, Box::new(Buffer::zeroed(1024, 1, SR)))
         .unwrap();
     let mut units: Vec<UnitSpec> = (0..locals)
-        .map(|_| UnitSpec::new("LocalBuf", Rate::Scalar, vec![c(1.0), c(16.0)], 1))
+        .map(|i| {
+            UnitSpec::new(
+                "LocalBuf",
+                Rate::Scalar,
+                vec![c(i as f32), c(1.0), c(16.0)],
+                1,
+            )
+        })
         .collect();
     let trig = units.len() as u32;
     units.push(kr("FFTTrigger", vec![buffer, c(hop), c(0.0)]));
@@ -517,11 +525,19 @@ fn trigger_outputs(
         vec![c(0.0), u(trig + 1)],
         0,
     ));
-    controller.add_synthdef(SynthDef {
+    let def = SynthDef {
         name: "t".to_string(),
         params: vec![],
         units,
-    });
+    };
+    let num_local_bufs = locals;
+    controller.add_synthdef_header(
+        def,
+        SynthDefHeader {
+            num_local_bufs,
+            ..Default::default()
+        },
+    );
     controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
         .unwrap();

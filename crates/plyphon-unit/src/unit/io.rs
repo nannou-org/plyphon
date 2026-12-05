@@ -114,19 +114,18 @@ pub fn control_in_touched(buses: &Buses, ch: usize, buf_counter: u64) -> bool {
     buses.control().is_touched(ch, buf_counter)
 }
 
-/// Local feedback-bus channel `ch` for this block (read), for `LocalIn` - the value `LocalOut` wrote
-/// last block. An empty slice if `ch` is out of range.
-pub fn local_in<'a>(local: &'a LocalBus<'_>, ch: usize) -> &'a [f32] {
-    local.channel(ch)
+/// Local audio (`audio`) or control bus channel `ch`, for `LocalIn`: `None` unless a `LocalOut`
+/// wrote it this tick or the one before (IOUGens.cpp:2251-2266). Out of range is `None`.
+pub fn local_in<'a>(local: &'a LocalBus<'_>, audio: bool, ch: usize) -> Option<&'a [f32]> {
+    local.read(audio, ch)
 }
 
-/// Overwrite local feedback-bus channel `ch` with `src` for this block, for `LocalOut`. Out of range
-/// is a no-op; a shorter `src` leaves the channel's tail untouched.
-pub fn local_out(local: &mut LocalBus<'_>, ch: usize, src: &[f32]) {
-    if let Some(dst) = local.channel_mut(ch) {
-        let n = dst.len().min(src.len());
-        dst[..n].copy_from_slice(&src[..n]);
-    }
+/// Write `src` to local audio (`audio`) or control bus channel `ch`, for `LocalOut`: copied over
+/// the channel, or added to it when a `LocalOut` already wrote it this tick
+/// (IOUGens.cpp:2434-2454). Out of range is a no-op; a shorter `src` leaves the channel's tail
+/// untouched.
+pub fn local_out(local: &mut LocalBus<'_>, audio: bool, ch: usize, src: &[f32]) {
+    local.write(audio, ch, src);
 }
 
 /// Accumulate `value` into control bus channel `ch` for this block (`Out.kr`). Out of range is a

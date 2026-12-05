@@ -30,8 +30,7 @@ fn compile(def: &SynthDef) -> Result<GraphDef, BuildError> {
         &rate,
         64,
         32,
-        None,
-        1,
+        &Default::default(),
     )
 }
 

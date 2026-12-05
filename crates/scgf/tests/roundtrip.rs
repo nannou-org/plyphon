@@ -60,8 +60,8 @@ fn round_trips() {
     assert_eq!(parsed, file);
 }
 
-/// A two-def file exercising the version-3 framing: one reblocked def, one resampled def, so encode
-/// must emit version 3 with the per-def size prefix and the trailing reblock/resample fields.
+/// A two-def file exercising the version-3 framing: one reblocked def, one resampled def with local
+/// counts, so encode must emit version 3 with the per-def size prefix and the trailing fields.
 fn reblock_resample_file() -> SynthDefFile {
     let ugen = || Ugen {
         name: "Out".to_string(),
@@ -83,6 +83,9 @@ fn reblock_resample_file() -> SynthDefFile {
                 name: "resampled".to_string(),
                 ugens: vec![ugen()],
                 resample_factor: 2.0,
+                num_local_bufs: 1,
+                num_local_audio_bus_channels: 2,
+                num_local_control_bus_channels: 3,
                 ..Default::default()
             },
         ],
@@ -95,6 +98,11 @@ fn round_trips_v3_reblock_resample() {
     let bytes = encode(&file).expect("encode v3");
     // A non-default reblock/resample forces version 3 (the version word follows the 4-byte magic).
     assert_eq!(bytes[4..8], 3i32.to_be_bytes());
+    // Each def ends in its local buffer and bus counts (SC_GraphDef.cpp:399-403).
+    assert_eq!(
+        bytes[bytes.len() - 12..],
+        [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3]
+    );
     let parsed = parse(&bytes).expect("parse v3");
     assert_eq!(parsed, file);
 }

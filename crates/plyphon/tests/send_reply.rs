@@ -21,8 +21,7 @@ fn try_compile(def: &SynthDef) -> Result<(), BuildError> {
         &rate,
         64,
         32,
-        None,
-        1,
+        &Default::default(),
     )
     .map(|_| ())
 }

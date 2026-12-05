@@ -26,7 +26,7 @@ use hashbrown::HashMap;
 use rtrb::Producer;
 use thiserror::Error;
 
-use crate::synthdef::{SynthDef, SynthDefLibrary};
+use crate::synthdef::{SynthDef, SynthDefHeader, SynthDefLibrary};
 use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::rate::RateInfo;
 use plyphon_dsp::stream::{StreamConsumer, StreamProducer, cue, cue_recording};
@@ -123,11 +123,11 @@ pub enum GroupNewError {
 pub struct Controller {
     registry: UnitRegistry,
     defs: SynthDefLibrary,
-    /// Per-def graph-rate overrides keyed by def name, absent for an ordinary def: `(reblock block
-    /// size, oversample factor)` - scsynth's `Reblock(n)` / `Resample(n)`. The authored `SynthDef`
-    /// carries no such field (it is constructed by literal in many places), so the setting rides
-    /// alongside here and is threaded into `compile`.
-    graph_rate: HashMap<String, (Option<usize>, usize)>,
+    /// Per-def headers keyed by def name, absent for a default one: scsynth's `Reblock(n)` /
+    /// `Resample(n)` and local buffer and bus counts. The authored `SynthDef` carries no such field
+    /// (it is constructed by literal in many places), so the header rides alongside here and is
+    /// threaded into `compile`.
+    headers: HashMap<String, SynthDefHeader>,
     /// Current compiled def per name (also the controller's retained `Arc` for it).
     compiled: HashMap<String, Arc<GraphDef>>,
     /// Stable name -> `def_id`, assigned on first compile and reused across recompiles.
@@ -166,7 +166,7 @@ impl Controller {
         Controller {
             registry: UnitRegistry::with_builtins(),
             defs: SynthDefLibrary::new(),
-            graph_rate: HashMap::new(),
+            headers: HashMap::new(),
             compiled: HashMap::new(),
             def_ids: HashMap::new(),
             pool_slots: vec![0; options.max_synthdefs],
@@ -241,7 +241,7 @@ impl Controller {
     /// uses it (so it can surface a [`BuildError`]); redefining a name retires any current compiled
     /// form (see [`reap_retired_defs`](Self::reap_retired_defs)) and forces a recompile on next use.
     pub fn add_synthdef(&mut self, def: SynthDef) {
-        self.add_synthdef_rate(def, None, 1);
+        self.add_synthdef_header(def, SynthDefHeader::default());
     }
 
     /// Add (or replace) a synth definition that runs *reblocked* - its graph at a smaller control
@@ -251,7 +251,11 @@ impl Controller {
     /// of a SynthDef carrying a `Reblock`, for callers that author defs in memory rather than parsing
     /// scsynth's binary v3 format.
     pub fn add_synthdef_reblocked(&mut self, def: SynthDef, block_size: usize) {
-        self.add_synthdef_rate(def, Some(block_size), 1);
+        let header = SynthDefHeader {
+            reblock: Some(block_size),
+            ..Default::default()
+        };
+        self.add_synthdef_header(def, header);
     }
 
     /// Add (or replace) a synth definition that runs *oversampled* by `factor` (scsynth's
@@ -259,19 +263,23 @@ impl Controller {
     /// nonlinear units. `factor` must be a power of two, else the deferred compile fails with
     /// [`BuildError::InvalidResample`].
     pub fn add_synthdef_resampled(&mut self, def: SynthDef, factor: usize) {
-        self.add_synthdef_rate(def, None, factor);
+        let header = SynthDefHeader {
+            resample: factor,
+            ..Default::default()
+        };
+        self.add_synthdef_header(def, header);
     }
 
-    /// Add (or replace) a synth definition with explicit `reblock`/`resample` graph-rate overrides -
-    /// the canonical entry the binary-def parser uses (a v3 `.scsyndef`'s `Reblock`/`Resample`). The
-    /// three `add_synthdef`/`add_synthdef_reblocked`/`add_synthdef_resampled` helpers delegate here.
-    /// An ordinary def (`None`/`1`) stores no override, so the deferred compile uses the World rate.
-    pub fn add_synthdef_rate(&mut self, def: SynthDef, reblock: Option<usize>, resample: usize) {
-        if reblock.is_none() && resample == 1 {
-            self.graph_rate.remove(&def.name);
+    /// Add (or replace) a synth definition with its header: its `Reblock`/`Resample` and the local
+    /// buffers and local bus channels its synths have - the canonical entry the binary-def parser
+    /// uses (a v3 `.scsyndef`'s header). The `add_synthdef*` helpers delegate here. A def that uses
+    /// `LocalBuf`, `LocalIn` or `LocalOut` declares their counts here, as sclang writes them; a
+    /// default header has none, as a version 1 or 2 def.
+    pub fn add_synthdef_header(&mut self, def: SynthDef, header: SynthDefHeader) {
+        if header == SynthDefHeader::default() {
+            self.headers.remove(&def.name);
         } else {
-            self.graph_rate
-                .insert(def.name.clone(), (reblock, resample));
+            self.headers.insert(def.name.clone(), header);
         }
         self.insert_def(def);
     }
@@ -324,7 +332,7 @@ impl Controller {
             self.free_def_ids.push(def_id);
         }
         self.defs.remove(name);
-        self.graph_rate.remove(name);
+        self.headers.remove(name);
         self.reap_retired_defs();
         Ok(true)
     }
@@ -439,7 +447,7 @@ impl Controller {
             return Ok((self.def_ids[def_name], def.num_pool_slots()));
         }
         // Compile the authored def (the only place unit construction / allocation happens).
-        let (reblock, resample) = self.graph_rate.get(def_name).copied().unwrap_or((None, 1));
+        let header = self.headers.get(def_name).copied().unwrap_or_default();
         let graphdef = {
             let authored = self
                 .defs
@@ -451,8 +459,7 @@ impl Controller {
                 &self.control,
                 self.max_wire_bufs,
                 self.max_unit_outputs,
-                reblock,
-                resample,
+                &header,
             )?
         };
         // Assign a stable def_id (reused if this name was compiled before, else a freed id).

@@ -12,7 +12,8 @@
 //! The detectors require the default `fft` feature.
 
 use plyphon::{
-    AddAction, Buffer, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, Buffer, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec,
+    World, engine,
 };
 
 const SR: f64 = 48_000.0;
@@ -79,11 +80,19 @@ fn engine_with(
     controller
         .buffer_set(0, Box::new(Buffer::from_interleaved(buffer, 1, SR)))
         .expect("buffer_set");
-    controller.add_synthdef(SynthDef {
+    let def = SynthDef {
         name: "t".to_string(),
         params: vec![],
         units,
-    });
+    };
+    // An FFT chain's `LocalBuf`, if any.
+    controller.add_synthdef_header(
+        def,
+        SynthDefHeader {
+            num_local_bufs: 1,
+            ..Default::default()
+        },
+    );
     controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
         .expect("synth_new");
@@ -196,7 +205,7 @@ fn onset_detectors_size_themselves_from_an_fft_chain() {
             UnitSpec::new(
                 "LocalBuf",
                 Rate::Scalar,
-                vec![c(1.0), c(ONSET_FRAME as f32)],
+                vec![c(0.0), c(1.0), c(ONSET_FRAME as f32)],
                 1,
             ),
             UnitSpec::new("Impulse", Rate::Audio, vec![c(20.0), c(0.0)], 1),

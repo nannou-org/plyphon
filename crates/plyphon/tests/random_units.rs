@@ -80,8 +80,7 @@ fn try_compile(unit: UnitSpec) -> Result<(), BuildError> {
         &rate,
         64,
         32,
-        None,
-        1,
+        &Default::default(),
     )
     .map(|_| ())
 }

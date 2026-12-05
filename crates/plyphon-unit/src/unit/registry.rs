@@ -225,9 +225,8 @@ pub struct BuildContext<'a> {
     pub control: &'a RateInfo,
     /// scsynth's `mSpecialIndex` (e.g. which binary/unary operator).
     pub special_index: i16,
-    /// How many graph-local buffers earlier units of this def have declared - the next `LocalBuf`'s
-    /// declaration index (scsynth's running `parent->localBufNum`). The compile loop advances it per
-    /// built unit that declares one; every other unit ignores it.
+    /// How many `LocalBuf`s come before this unit in the def: a `LocalBuf`'s place, which marks the
+    /// local buffer it allocates. Every other unit ignores it.
     pub local_bufs_so_far: usize,
 }
 

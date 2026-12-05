@@ -96,6 +96,12 @@ pub struct SynthDef {
     pub resample_factor: f32,
     /// Synth-control index for a control-driven `resample_factor` (`-1.0`); else `0`.
     pub resample_index: u32,
+    /// The def's local buffer count (scsynth's `mNumLocalSndBufs`); `0` before version 3.
+    pub num_local_bufs: i32,
+    /// The def's local audio bus channels (`mNumLocalAudioBusChannels`); `0` before version 3.
+    pub num_local_audio_bus_channels: i32,
+    /// The def's local control bus channels (`mNumLocalControlBusChannels`); `0` before version 3.
+    pub num_local_control_bus_channels: i32,
 }
 
 impl Default for SynthDef {
@@ -114,6 +120,9 @@ impl Default for SynthDef {
             block_size_index: 0,
             resample_factor: 1.0,
             resample_index: 0,
+            num_local_bufs: 0,
+            num_local_audio_bus_channels: 0,
+            num_local_control_bus_channels: 0,
         }
     }
 }

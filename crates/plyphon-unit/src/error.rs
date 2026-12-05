@@ -64,10 +64,6 @@ pub enum BuildError {
     /// produce one value per pull); a multi-output demand input cannot be resolved.
     #[error("a demand source has {0} outputs but must have exactly one")]
     DemandMultiOutput(usize),
-    /// A def has more than one `LocalIn` or `LocalOut`. The v1 feedback bus supports exactly one of
-    /// each (its channel count is taken from the single `LocalIn`).
-    #[error("a def may have at most one LocalIn and one LocalOut")]
-    MultipleLocalBuses,
     /// An emitting unit (`SendReply`) was given a non-constant label length or character. The OSC path
     /// is encoded as constant float inputs (scsynth's scheme), so it must be known at compile time.
     #[error("an emitting unit's label must be encoded as compile-time constant inputs")]

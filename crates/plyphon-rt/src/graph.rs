@@ -285,7 +285,9 @@ impl Graph {
             mut ctrl,
             mut pmaps,
             mut done_flags,
-            mut local,
+            mut local_touched,
+            mut local_audio,
+            mut local_control,
             mut lbuf_meta,
             mut amaps,
             mut lag_state,
@@ -450,6 +452,9 @@ impl Graph {
         for tick in 0..num_ticks {
             // The first block's first tick constructs every unit before the block's calc (below).
             let first = first_block && tick == 0;
+            // The local buses' stamp: scsynth's `bufCounter * numTicks + tickCounter`
+            // (IOUGens.cpp:2232-2236) plus one, as plyphon's `buf_counter` counts from 1.
+            let counter = (buf_counter - 1) * num_ticks as u64 + tick as u64 + 1;
             // The node's creation offset applies to the constructors and the first calc tick
             // (`OffsetOut` delays the onset by it); later ticks/blocks start at the boundary.
             let (sample_offset, subsample_offset) = match tick {
@@ -573,11 +578,16 @@ impl Graph {
                     Rate::Audio if !construct => bs,
                     _ => 1,
                 };
-                // scsynth's `LocalBuf_Ctor`: on the first block a `LocalBuf` reads its shape from
-                // its live inputs and its storage is appended to the block, which moves the block,
-                // so every span is carved again from the grown block before the unit runs.
-                if construct && let Some((index, shape)) = v.local_buf {
-                    let (channels, frames) = shape(&Inputs::new(&v.inputs, &*audio, &*ctrl, bs));
+                // scsynth's `LocalBuf_Ctor`: on the first block a `LocalBuf` reads the local buffer
+                // it allocates from its live inputs and, unless an earlier `LocalBuf` holds it, its
+                // storage is appended to the block, which moves the block, so every span is carved
+                // again from the grown block before the unit runs.
+                if construct
+                    && let Some((place, request)) = v.local_buf
+                    && let ins = &Inputs::new(&v.inputs, &*audio, &*ctrl, bs)
+                    && let Some((bufnum, channels, frames)) = request(ins, lbuf_meta.len())
+                    && lbuf_meta.get(bufnum).is_some_and(|meta| meta.owner == 0)
+                {
                     let grown = grow_local_bufs(
                         block.pool,
                         &mut self.block,
@@ -585,6 +595,7 @@ impl Graph {
                         &mut self.local_samples,
                         channels,
                         frames,
+                        place,
                     );
                     let Some(spans) = carve(block.pool, &self.block, &layout, self.local_samples)
                     else {
@@ -597,7 +608,9 @@ impl Graph {
                         ctrl,
                         pmaps,
                         done_flags,
-                        local,
+                        local_touched,
+                        local_audio,
+                        local_control,
                         lbuf_meta,
                         amaps,
                         lag_state,
@@ -606,8 +619,8 @@ impl Graph {
                     } = spans;
                     // A failed allocation leaves the record without storage; the `LocalBuf` then
                     // outputs `-1` and reports done.
-                    if let (Some(meta), Some(slot)) = (grown, lbuf_meta.get_mut(index as usize)) {
-                        *slot = meta;
+                    if let Some(meta) = grown {
+                        lbuf_meta[bufnum] = meta;
                     }
                 }
                 let state = &mut state_arena[v.state_offset..v.state_offset + v.state_size];
@@ -723,7 +736,13 @@ impl Graph {
                         running_synths: block.running_synths,
                         done: DoneState::new(&*done_flags, &mut done_flag),
                         node_ops: NodeOpSink::new(&mut *block.node_ops, block.node_op_cap),
-                        local: LocalBus::new(&mut *local, bs),
+                        local: LocalBus::new(
+                            &mut *local_audio,
+                            &mut *local_control,
+                            &mut *local_touched,
+                            bs,
+                            counter,
+                        ),
                         // A local buffer's own sample rate is the graph's audio rate (scsynth's
                         // `FULLRATE`).
                         local_bufs: LocalBufs::new(
@@ -919,7 +938,9 @@ struct Spans<'p> {
     ctrl: &'p mut [f32],
     pmaps: &'p [u32],
     done_flags: &'p mut [u32],
-    local: &'p mut [f32],
+    local_touched: &'p mut [u64],
+    local_audio: &'p mut [f32],
+    local_control: &'p mut [f32],
     lbuf_meta: &'p mut [LocalBufMeta],
     amaps: &'p [u32],
     lag_state: &'p mut [f32],
@@ -967,7 +988,9 @@ fn carve<'p>(
         ctrl,
         pmaps,
         done_flags,
-        local,
+        local_touched,
+        local_audio,
+        local_control,
         lbuf_meta,
         amaps,
         lag_state,
@@ -982,7 +1005,9 @@ fn carve<'p>(
             layout.control.range(),
             layout.pmaps.range(),
             layout.done_flags.range(),
-            layout.local.range(),
+            layout.local_touched.range(),
+            layout.local_audio.range(),
+            layout.local_control.range(),
             layout.local_buf_meta.range(),
             layout.amaps.range(),
             layout.lag_state.range(),
@@ -997,7 +1022,9 @@ fn carve<'p>(
         ctrl: cast_slice_mut(ctrl),
         pmaps: cast_slice(pmaps),
         done_flags: cast_slice_mut(done_flags),
-        local: cast_slice_mut(local),
+        local_touched: cast_slice_mut(local_touched),
+        local_audio: cast_slice_mut(local_audio),
+        local_control: cast_slice_mut(local_control),
         lbuf_meta: cast_slice_mut(lbuf_meta),
         amaps: cast_slice(amaps),
         lag_state: cast_slice_mut(lag_state),
@@ -1006,24 +1033,22 @@ fn carve<'p>(
     })
 }
 
-/// Append a `channels x frames` local buffer to `block` - scsynth's `LocalBuf_allocBuffer`, run
-/// from `LocalBuf_Ctor` with `(int)IN0(0)` channels and `(int)IN0(1)` frames. The block is
-/// reallocated with room for the new storage (allocate, copy, free), and the new samples are
-/// zeroed. Returns the buffer's record, or `None` - leaving `block` untouched - when the shape is
-/// out of range or the pool cannot hold the grown block.
+/// Append a `channels x frames` local buffer allocated by the `LocalBuf` at `place` to `block` -
+/// scsynth's `LocalBuf_allocBuffer` `RTAlloc` (DelayUGens.cpp:582-612). The block is reallocated
+/// with room for the new storage (allocate, copy, free). Returns the buffer's record, or `None` -
+/// leaving `block` untouched - when the pool cannot hold the grown block.
 fn grow_local_bufs(
     pool: &mut Pool,
     block: &mut Region,
     layout: &BlockLayout,
     local_samples: &mut u32,
-    channels: f32,
-    frames: f32,
+    channels: u32,
+    frames: u32,
+    place: u32,
 ) -> Option<LocalBufMeta> {
-    // A negative shape asks for no storage (scsynth would request a size no pool can hold).
-    let channels = (channels as i32).max(0) as u32;
-    let frames = (frames as i32).max(0) as u32;
     let offset = *local_samples;
-    // Offsets stay representable in the `u32` records.
+    // Offsets stay representable in the `u32` records; scsynth's `int` product overflowing is
+    // undefined, and the pool cannot hold it here.
     let grown_samples = offset.checked_add(channels.checked_mul(frames)?)?;
     let bytes = (grown_samples as usize)
         .checked_mul(4)?
@@ -1035,6 +1060,7 @@ fn grow_local_bufs(
     };
     let (kept, fresh) = new.split_at_mut(old.len());
     kept.copy_from_slice(old);
+    // scsynth reads `RTAlloc`'d samples uninitialised; plyphon zeroes them.
     fresh.fill(0);
     pool.dealloc(core::mem::replace(block, grown));
     *local_samples = grown_samples;
@@ -1043,7 +1069,7 @@ fn grow_local_bufs(
         channels,
         frames,
         offset,
-        live: 1,
+        owner: place + 1,
     })
 }
 

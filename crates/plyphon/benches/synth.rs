@@ -15,8 +15,8 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use plyphon::{
-    AddAction, Controller, Event, InputRef, Nrt, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec,
-    World, engine,
+    AddAction, Controller, Event, InputRef, Nrt, Options, ROOT_GROUP_ID, Rate, SynthDef,
+    SynthDefHeader, UnitSpec, World, engine,
 };
 
 const BLOCK: usize = 64;
@@ -111,7 +111,7 @@ fn local_buf() -> SynthDef {
     def(
         "local_buf",
         vec![
-            unit("LocalBuf", Rate::Scalar, vec![c(1.0), c(FRAMES)], 1),
+            unit("LocalBuf", Rate::Scalar, vec![c(0.0), c(1.0), c(FRAMES)], 1),
             unit("SinOsc", Rate::Audio, vec![c(440.0), c(0.0)], 1),
             unit(
                 "Phasor",
@@ -133,7 +133,7 @@ fn fft() -> SynthDef {
     def(
         "fft",
         vec![
-            unit("LocalBuf", Rate::Scalar, vec![c(1.0), c(SIZE)], 1),
+            unit("LocalBuf", Rate::Scalar, vec![c(0.0), c(1.0), c(SIZE)], 1),
             unit("SinOsc", Rate::Audio, vec![c(440.0), c(0.0)], 1),
             unit(
                 "FFT",
@@ -161,7 +161,15 @@ impl Engine {
         let (mut controller, nrt, world) = engine(opts());
         for d in [plain(), delays(), local_buf(), fft()] {
             let name = d.name.clone();
-            controller.add_synthdef(d);
+            // `local_buf` and `fft` each hold one `LocalBuf`.
+            let num_local_bufs = 1;
+            controller.add_synthdef_header(
+                d,
+                SynthDefHeader {
+                    num_local_bufs,
+                    ..Default::default()
+                },
+            );
             controller
                 .ensure_compiled(&name)
                 .expect("scenario def compiles");

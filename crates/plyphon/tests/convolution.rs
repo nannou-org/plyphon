@@ -8,7 +8,7 @@
 
 use plyphon::{
     AddAction, Buffer, BuildError, Event, GraphDef, InputRef, Options, Param, ROOT_GROUP_ID, Rate,
-    RateInfo, SynthDef, UnitRegistry, UnitSpec, World, engine,
+    RateInfo, SynthDef, SynthDefHeader, UnitRegistry, UnitSpec, World, engine,
 };
 
 const SR: f64 = 48_000.0;
@@ -190,8 +190,10 @@ fn compile(def: &SynthDef, reblock: Option<usize>) -> Result<GraphDef, BuildErro
         &rate,
         64,
         32,
-        reblock,
-        1,
+        &SynthDefHeader {
+            reblock,
+            ..Default::default()
+        },
     )
 }
 

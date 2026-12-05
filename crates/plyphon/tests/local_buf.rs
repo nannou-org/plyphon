@@ -5,7 +5,8 @@
 //! synth starts from each `LocalBuf`'s live inputs (a failed allocation yields buffer `-1`).
 
 use plyphon::{
-    AddAction, Buffer, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, World, engine,
+    AddAction, Buffer, Controller, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef,
+    SynthDefHeader, UnitSpec, World, engine,
 };
 
 const SR: f64 = 48_000.0;
@@ -49,9 +50,14 @@ fn c(v: f32) -> InputRef {
     InputRef::Constant(v)
 }
 
-/// `LocalBuf(numChannels, numFrames)` - scalar, constant shape.
-fn local_buf(channels: f32, frames: f32) -> UnitSpec {
-    UnitSpec::new("LocalBuf", Rate::Scalar, vec![c(channels), c(frames)], 1)
+/// `LocalBuf(numFrames, numChannels)` allocating local buffer `bufnum` - scalar, constant shape.
+fn local_buf(bufnum: f32, channels: f32, frames: f32) -> UnitSpec {
+    UnitSpec::new(
+        "LocalBuf",
+        Rate::Scalar,
+        vec![c(bufnum), c(channels), c(frames)],
+        1,
+    )
 }
 
 /// `Phasor.ar(0, 1, 0, end, 0)`: the frame counter 0, 1, ..., end-1, wrapping.
@@ -69,14 +75,26 @@ fn buf_rd(buf: InputRef, phase: InputRef) -> UnitSpec {
     UnitSpec::new("BufRd", Rate::Audio, vec![buf, phase, c(1.0), c(1.0)], 1)
 }
 
-/// Build a world playing `units` as the def `t`, and render `blocks` control blocks.
-fn render(units: Vec<UnitSpec>, blocks: usize) -> Vec<f32> {
-    let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(SynthDef {
-        name: "t".to_string(),
+/// Add `units` as the def `name` with `num_local_bufs` local buffers.
+fn add(controller: &mut Controller, name: &str, units: Vec<UnitSpec>, num_local_bufs: usize) {
+    let header = SynthDefHeader {
+        num_local_bufs,
+        ..Default::default()
+    };
+    let name = name.to_string();
+    let def = SynthDef {
+        name,
         params: vec![],
         units,
-    });
+    };
+    controller.add_synthdef_header(def, header);
+}
+
+/// Build a world playing `units` as the def `t` with two local buffers, and render `blocks` control
+/// blocks.
+fn render(units: Vec<UnitSpec>, blocks: usize) -> Vec<f32> {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    add(&mut controller, "t", units, 2);
     controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
         .expect("synth_new");
@@ -93,25 +111,44 @@ fn first_sample(world: &mut World) -> f32 {
 }
 
 #[test]
-fn local_buf_outputs_capacity_plus_declaration_index() {
-    // Two LocalBufs in one def: the first's number is the table capacity, the second's is one past
-    // it (scsynth's `world->mNumSndBufs + i`, assigned in unit order).
-    for (which, expected) in [(0u32, MAX_BUFFERS as f32), (1, MAX_BUFFERS as f32 + 1.0)] {
-        let buf = render(
-            vec![
-                local_buf(1.0, 4.0),
-                local_buf(2.0, 8.0),
-                UnitSpec::new("K2A", Rate::Audio, vec![u(which)], 1),
-                out(2),
-            ],
-            2,
-        );
-        assert!(
-            buf.iter().all(|&s| s == expected),
-            "LocalBuf {which} outputs {expected}, got {}",
-            buf[0]
-        );
+fn local_buf_allocates_the_local_buffer_its_input_names() {
+    // As compiled scsynth (DelayUGens.cpp:614-652) in a def with two local buffers: `[bufnum,
+    // numChannels, numFrames]` outputs `world->mNumSndBufs + bufnum` from the one that allocates
+    // it, and `-1` for a held buffer, a bufnum past the buffers or NaN, a channel count under one,
+    // under three inputs, and in a def with no local buffers.
+    let (mut controller, _nrt, mut world) = engine(Options {
+        output_channels: 8,
+        ..opts()
+    });
+    let t = vec![
+        vec![0., 1., 8.],
+        vec![0., 1., 8.],
+        vec![2., 1., 8.],
+        vec![f32::NAN, 1., 8.],
+        vec![1., 0., 8.],
+        vec![1., 2., 4.],
+        vec![1., 1.],
+    ];
+    let mut bus = 0;
+    for (name, num_local_bufs, rows) in [("t", 2, t), ("none", 0, vec![vec![0., 1., 8.]])] {
+        let n = rows.len() as u32;
+        let local_buf = |r: Vec<f32>| {
+            UnitSpec::new("LocalBuf", Rate::Scalar, r.into_iter().map(c).collect(), 1)
+        };
+        let mut units: Vec<_> = rows.into_iter().map(local_buf).collect();
+        units.extend((0..n).map(|i| UnitSpec::new("K2A", Rate::Audio, vec![u(i)], 1)));
+        let outs = [c(bus as f32)].into_iter().chain((n..2 * n).map(u));
+        units.push(UnitSpec::new("Out", Rate::Audio, outs.collect(), 0));
+        bus += n;
+        add(&mut controller, name, units, num_local_bufs);
+        controller
+            .synth_new(name, ROOT_GROUP_ID, AddAction::Tail)
+            .expect("synth_new");
     }
+    let mut buf = vec![0.0f32; BLOCK * 8];
+    world.fill(&mut buf, 8);
+    let local = MAX_BUFFERS as f32;
+    assert_eq!(buf[..8], [local, -1., -1., -1., -1., local + 1., -1., -1.]);
 }
 
 #[test]
@@ -122,7 +159,7 @@ fn buf_wr_writes_and_buf_rd_reads_a_local_buffer() {
     let buf = render(
         vec![
             // 0: the graph-local buffer, 1 channel x 64 frames.
-            local_buf(1.0, 64.0),
+            local_buf(0.0, 1.0, 64.0),
             // 1: frame counter 0..64.
             frame_phasor(64.0),
             // 2: BufWr.ar([phasor], bufnum: local, phase: phasor, loop: 1).
@@ -148,7 +185,7 @@ fn set_buf_values_read_back_at_the_offset() {
     // frames, so the output repeats [0, 0, 5, 6, 7, 0, 0, 0] (the storage is zeroed at spawn).
     let buf = render(
         vec![
-            local_buf(1.0, 8.0),
+            local_buf(0.0, 1.0, 8.0),
             UnitSpec::new(
                 "SetBuf",
                 Rate::Scalar,
@@ -175,7 +212,7 @@ fn clear_buf_after_set_buf_yields_zeros() {
     // does (SetBuf/ClearBuf output a constant 0, like scsynth).
     let buf = render(
         vec![
-            local_buf(1.0, 8.0),
+            local_buf(0.0, 1.0, 8.0),
             UnitSpec::new(
                 "SetBuf",
                 Rate::Scalar,
@@ -197,13 +234,12 @@ fn clear_buf_after_set_buf_yields_zeros() {
 
 #[test]
 fn max_local_bufs_is_a_declaration_no_op() {
-    // sclang emits MaxLocalBufs(count) automatically; plyphon sizes the storage from the LocalBuf
-    // units themselves, so the unit only consumes its input and outputs 0 - and the LocalBufs it
-    // "declares" work regardless of the count it names.
+    // sclang wrote MaxLocalBufs(count) into version 1 and 2 defs; scsynth now sizes the local
+    // buffers from the def's header, so the unit does nothing, whatever count it names.
     let buf = render(
         vec![
             UnitSpec::new("MaxLocalBufs", Rate::Scalar, vec![c(1.0)], 1),
-            local_buf(1.0, 8.0),
+            local_buf(0.0, 1.0, 8.0),
             UnitSpec::new(
                 "SetBuf",
                 Rate::Scalar,
@@ -229,7 +265,7 @@ fn two_instances_of_one_def_do_not_share_local_buffers() {
     // per-instance storage the sum stays v1 + v2.
     let units = vec![
         // 0: the 1-frame local buffer.
-        local_buf(1.0, 1.0),
+        local_buf(0.0, 1.0, 1.0),
         // 1: one uniform draw in [0, 1), distinct per instance (per-instance RNG seeds).
         UnitSpec::new("Rand", Rate::Scalar, vec![c(0.0), c(1.0)], 1),
         // 2: the draw as an audio signal.
@@ -257,11 +293,7 @@ fn two_instances_of_one_def_do_not_share_local_buffers() {
         out(4),
     ];
     let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(SynthDef {
-        name: "t".to_string(),
-        params: vec![],
-        units,
-    });
+    add(&mut controller, "t", units, 2);
     controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
         .expect("first synth");
@@ -296,7 +328,7 @@ fn buf_info_reports_the_local_shape() {
     ] {
         let buf = render(
             vec![
-                local_buf(2.0, 17.0),
+                local_buf(0.0, 2.0, 17.0),
                 UnitSpec::new(unit, Rate::Control, vec![u(0)], 1),
                 UnitSpec::new("K2A", Rate::Audio, vec![u(1)], 1),
                 out(2),
@@ -354,7 +386,7 @@ fn play_buf_with_an_audio_rate_rate_reads_only_world_buffers() {
         let set = vec![u(0), c(2.0), c(3.0), c(5.0), c(6.0), c(7.0)];
         let play = vec![u(0), rate, c(0.0), c(0.0), c(1.0)];
         let units = vec![
-            local_buf(1.0, 8.0),
+            local_buf(0.0, 1.0, 8.0),
             UnitSpec::new("SetBuf", Rate::Scalar, set, 1),
             UnitSpec::new("DC", Rate::Audio, vec![c(1.0)], 1),
             UnitSpec::new("PlayBuf", Rate::Audio, play, 1),
@@ -389,7 +421,7 @@ fn fft_ifft_reconstructs_a_sine_over_a_local_buf() {
     let freq = 20.0 * bin;
     let units = vec![
         // 0: the chain buffer, 1 channel x FFT_SIZE frames, graph-local.
-        local_buf(1.0, FFT_SIZE as f32),
+        local_buf(0.0, 1.0, FFT_SIZE as f32),
         // 1: SinOsc.ar(freq).
         UnitSpec::new("SinOsc", Rate::Audio, vec![c(freq), c(0.0)], 1),
         // 2: SinOsc * 0.5.
@@ -419,7 +451,7 @@ fn fft_ifft_reconstructs_a_sine_over_a_local_buf() {
     // `FFTBase_Ctor` sizes the chain by `buf->samples` (FFT_UGens.cpp:110): 512 stereo frames run
     // the same 1024-point chain.
     let mut stereo = units.clone();
-    stereo[0] = local_buf(2.0, FFT_SIZE as f32 / 2.0);
+    stereo[0] = local_buf(0.0, 2.0, FFT_SIZE as f32 / 2.0);
     let output = render(units, 12_288 / BLOCK);
     assert_eq!(render(stereo, 12_288 / BLOCK), output);
     let tail = &output[8_192..];
@@ -451,7 +483,7 @@ fn an_fft_keeps_the_chain_buffer_its_constructor_found() {
     let line = vec![c(local), c(local + 9.0), c(0.01), c(0.0)];
     let fft = vec![u(1), u(2), c(0.5), c(0.0), c(1.0), c(0.0)];
     let units = vec![
-        local_buf(1.0, 1024.0),
+        local_buf(0.0, 1.0, 1024.0),
         UnitSpec::new("Line", Rate::Control, line, 1),
         UnitSpec::new("SinOsc", Rate::Audio, vec![c(440.0), c(0.0)], 1),
         UnitSpec::new("FFT", Rate::Control, fft, 1),
@@ -468,7 +500,7 @@ fn set_buf_and_clear_buf_output_zero() {
     let writer = |name: &str, inputs: Vec<InputRef>| {
         let buf = render(
             vec![
-                local_buf(1.0, 8.0),
+                local_buf(0.0, 1.0, 8.0),
                 UnitSpec::new(name, Rate::Scalar, inputs, 1),
                 UnitSpec::new("K2A", Rate::Audio, vec![u(1)], 1),
                 out(2),
@@ -492,8 +524,8 @@ fn two_buffer_pv_ops_tolerate_a_one_sample_buffer() {
     // the op must skip it rather than panic the audio thread. Rendering is the assertion: the
     // pre-guard code panicked on `data()[1]` in the very first block.
     let units = vec![
-        local_buf(1.0, 1.0),
-        local_buf(1.0, 1.0),
+        local_buf(0.0, 1.0, 1.0),
+        local_buf(1.0, 1.0, 1.0),
         UnitSpec::new("PV_Add", Rate::Control, vec![u(0), u(1)], 1),
         UnitSpec::new("K2A", Rate::Audio, vec![u(2)], 1),
         out(3),
@@ -504,7 +536,7 @@ fn two_buffer_pv_ops_tolerate_a_one_sample_buffer() {
 
 #[test]
 fn local_buf_shape_is_read_from_its_inputs_at_start() {
-    // scsynth's `LocalBuf_Ctor` reads `IN0(0)`/`IN0(1)`, whatever they are wired to. Here the frame
+    // scsynth's `LocalBuf_Ctor` reads `IN0(1)`/`IN0(2)`, whatever they are wired to. Here the frame
     // count is `SampleRate.ir * 0.001` = 48 frames: a ramp written through it wraps at 48.
     let buf = render(
         vec![
@@ -515,7 +547,7 @@ fn local_buf_shape_is_read_from_its_inputs_at_start() {
                 ..UnitSpec::new("BinaryOpUGen", Rate::Scalar, vec![u(0), c(0.001)], 1)
             },
             // 2: LocalBuf(1, SampleRate.ir * 0.001).
-            UnitSpec::new("LocalBuf", Rate::Scalar, vec![c(1.0), u(1)], 1),
+            UnitSpec::new("LocalBuf", Rate::Scalar, vec![c(0.0), c(1.0), u(1)], 1),
             // 3: frame counter 0..48.
             frame_phasor(48.0),
             // 4: BufWr the counter, 5: BufRd it back.
@@ -537,12 +569,12 @@ fn a_later_local_buf_keeps_an_earlier_buffers_writes() {
     let buf = render(
         vec![
             // 0: the first buffer, 1 x 64.
-            local_buf(1.0, 64.0),
+            local_buf(0.0, 1.0, 64.0),
             // 1: frame counter, 2: BufWr it into buffer 0.
             frame_phasor(64.0),
             UnitSpec::new("BufWr", Rate::Audio, vec![u(0), u(1), c(1.0), u(1)], 1),
             // 3: a second buffer, declared after the write, 2 x 1000.
-            local_buf(2.0, 1000.0),
+            local_buf(1.0, 2.0, 1000.0),
             // 4: BufRd buffer 0 after the growth.
             buf_rd(u(0), u(1)),
             out(4),
@@ -560,25 +592,23 @@ fn a_later_local_buf_keeps_an_earlier_buffers_writes() {
 #[test]
 fn a_local_buf_the_pool_cannot_hold_outputs_minus_one_and_is_done() {
     // scsynth's `LocalBuf_Ctor`: `fbufnum = -1` when the allocation fails. The unit reports done,
-    // so a watcher frees the synth; the huge and non-finite shapes fail without panicking.
+    // so a watcher frees the synth. A frame count past `int` casts to x86's `INT_MIN`, under one
+    // frame, so compiled scsynth outputs `-1` without allocating or reporting done.
     // `FreeSelfWhenDone` would never free the synth: its constructor sees the done flag the
     // failed constructor set, and frees (which `Graph_FirstCalc` undoes) and clears at once
     // (TriggerUGens.cpp:2410-2433), so `FreeSelf` watches `Done` instead.
-    for frames in [1.0e9, 1.0e30, f32::INFINITY] {
+    for (frames, done) in [(1.0e9, true), (1.0e30, false), (f32::INFINITY, false)] {
         let (mut controller, mut nrt, mut world) = engine(opts());
-        controller.add_synthdef(SynthDef {
-            name: "huge".to_string(),
-            params: vec![],
-            units: vec![
-                local_buf(2.0, frames),
-                UnitSpec::new("K2A", Rate::Audio, vec![u(0)], 1),
-                out(1),
-                UnitSpec::new("Done", Rate::Control, vec![u(0)], 1),
-                UnitSpec::new("FreeSelf", Rate::Control, vec![u(3)], 1),
-            ],
-        });
+        let units = vec![
+            local_buf(0.0, 2.0, frames),
+            UnitSpec::new("K2A", Rate::Audio, vec![u(0)], 1),
+            out(1),
+            UnitSpec::new("Done", Rate::Control, vec![u(0)], 1),
+            UnitSpec::new("FreeSelf", Rate::Control, vec![u(3)], 1),
+        ];
+        add(&mut controller, "t", units, 2);
         let id = controller
-            .synth_new("huge", ROOT_GROUP_ID, AddAction::Tail)
+            .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
             .expect("synth_new");
         assert_eq!(first_sample(&mut world), -1.0, "frames {frames}: no buffer");
         first_sample(&mut world);
@@ -586,18 +616,38 @@ fn a_local_buf_the_pool_cannot_hold_outputs_minus_one_and_is_done() {
         while let Some(event) = nrt.poll() {
             ended |= matches!(event, plyphon::Event::NodeEnded(info) if info.node == id);
         }
-        assert!(ended, "frames {frames}: the failed LocalBuf reports done");
+        assert_eq!(
+            ended, done,
+            "frames {frames}: the failed LocalBuf reports done"
+        );
     }
+}
+
+#[test]
+fn a_control_rate_local_buf_the_pool_cannot_hold_then_outputs_zero() {
+    // `ClearUnitOnMemFailed` (SC_Unit.h:96-101) sets the calc to `ClearUnitOutputs`: the
+    // constructor's `-1`, then `0` every block.
+    let (mut controller, _nrt, mut world) = engine(opts());
+    let mut buf = local_buf(0.0, 2.0, 1.0e9);
+    buf.rate = Rate::Control;
+    let units = vec![
+        buf,
+        UnitSpec::new("K2A", Rate::Audio, vec![u(0)], 1),
+        out(1),
+    ];
+    add(&mut controller, "t", units, 1);
+    controller
+        .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
+        .expect("synth_new");
+    assert_eq!(first_sample(&mut world), -1.0);
+    assert_eq!(first_sample(&mut world), 0.0);
 }
 
 #[test]
 fn local_buffer_storage_returns_when_the_synth_ends() {
     let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(SynthDef {
-        name: "t".to_string(),
-        params: vec![],
-        units: vec![local_buf(2.0, 48_000.0), local_buf(1.0, 1024.0)],
-    });
+    let units = vec![local_buf(0.0, 2.0, 48_000.0), local_buf(1.0, 1.0, 1024.0)];
+    add(&mut controller, "t", units, 2);
     let baseline = world.rt_memory_used();
     let id = controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)

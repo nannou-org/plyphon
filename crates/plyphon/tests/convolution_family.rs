@@ -221,8 +221,7 @@ fn compile(def: &SynthDef) -> Result<(), BuildError> {
         &rate_info,
         64,
         32,
-        None,
-        1,
+        &Default::default(),
     )
     .map(|_| ())
 }

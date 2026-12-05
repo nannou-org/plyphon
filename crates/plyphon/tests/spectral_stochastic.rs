@@ -1,7 +1,9 @@
 //! `PV_Diffuser` (spectral phase diffusion), `Gendy1` (dynamic stochastic synthesis), `IEnvGen`
 //! (index-driven envelope reading), and `TDuty` (demand-driven trigger stream).
 
-use plyphon::{AddAction, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, engine};
+use plyphon::{
+    AddAction, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, SynthDefHeader, UnitSpec, engine,
+};
 
 const SR: f64 = 48_000.0;
 const BLOCK: usize = 64;
@@ -30,11 +32,19 @@ fn out(src: u32) -> UnitSpec {
 
 fn render(units: Vec<UnitSpec>, blocks: usize) -> Vec<f32> {
     let (mut controller, _nrt, mut world) = engine(opts());
-    controller.add_synthdef(SynthDef {
+    let def = SynthDef {
         name: "t".to_string(),
         params: vec![],
         units,
-    });
+    };
+    // The chain's `LocalBuf`.
+    controller.add_synthdef_header(
+        def,
+        SynthDefHeader {
+            num_local_bufs: 1,
+            ..Default::default()
+        },
+    );
     controller
         .synth_new("t", ROOT_GROUP_ID, AddAction::Tail)
         .expect("synth_new");
@@ -83,7 +93,7 @@ fn diffuser_chain_sized(
         UnitSpec::new(
             "LocalBuf",
             Rate::Scalar,
-            vec![c(1.0), c(fft_size as f32)],
+            vec![c(0.0), c(1.0), c(fft_size as f32)],
             1,
         ),
         UnitSpec::new("SinOsc", Rate::Audio, vec![c(freq), c(0.0)], 1),
