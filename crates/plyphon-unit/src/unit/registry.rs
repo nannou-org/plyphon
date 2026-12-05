@@ -166,7 +166,7 @@ use crate::unit::rand::{
 };
 use crate::unit::rate_conv::{A2KCtor, DcCtor, K2ACtor, T2ACtor, T2KCtor};
 use crate::unit::record_buf::RecordBufCtor;
-use crate::unit::resonant::{BPFCtor, BRFCtor, RHPFCtor, RLPFCtor, ResonzCtor, RingzCtor};
+use crate::unit::resonant::{ResonantCtor, ResonantKind};
 use crate::unit::running_sum::RunningSumCtor;
 use crate::unit::scope_out::ScopeOutCtor;
 use crate::unit::section::{FOSCtor, SOSCtor};
@@ -313,12 +313,12 @@ impl UnitRegistry {
         registry.register("TwoZero", Box::new(TwoZeroCtor));
         registry.register("Decay", Box::new(DecayCtor));
         registry.register("Decay2", Box::new(Decay2Ctor));
-        registry.register("RLPF", Box::new(RLPFCtor));
-        registry.register("RHPF", Box::new(RHPFCtor));
-        registry.register("BPF", Box::new(BPFCtor));
-        registry.register("BRF", Box::new(BRFCtor));
-        registry.register("Resonz", Box::new(ResonzCtor));
-        registry.register("Ringz", Box::new(RingzCtor));
+        registry.register("RLPF", Box::new(ResonantCtor(ResonantKind::Rlpf)));
+        registry.register("RHPF", Box::new(ResonantCtor(ResonantKind::Rhpf)));
+        registry.register("BPF", Box::new(ResonantCtor(ResonantKind::Bpf)));
+        registry.register("BRF", Box::new(ResonantCtor(ResonantKind::Brf)));
+        registry.register("Resonz", Box::new(ResonantCtor(ResonantKind::Resonz)));
+        registry.register("Ringz", Box::new(ResonantCtor(ResonantKind::Ringz)));
         registry.register("Formlet", Box::new(FormletCtor));
         registry.register("MidEQ", Box::new(MidEQCtor));
         registry.register("MoogFF", Box::new(MoogFFCtor));

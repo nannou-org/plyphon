@@ -4,7 +4,9 @@
 //! `Slope`, `Delay1`, `Delay2`, `Slew`, `APF`) through the engine: each is checked for the frequency
 //! emphasis or time-domain shape scsynth's kernel produces.
 
-use plyphon::{AddAction, InputRef, Options, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, engine};
+use plyphon::{
+    AddAction, InputRef, Options, Param, ROOT_GROUP_ID, Rate, SynthDef, UnitSpec, engine,
+};
 
 const SR: f32 = 48_000.0;
 
@@ -623,4 +625,96 @@ fn hpz1_kr_reads_a_control_rate_input() {
         .inputs
         .extend([1.0, -1.0, 0.0].map(InputRef::Constant));
     assert!(run(units).iter().all(|&s| s == 1.0));
+}
+
+/// Samples 0, 1, 31 and 63 of blocks 0-3 at audio rate, then blocks 0-3 at control rate, from compiled
+/// scsynth: the input is `(k % 7 - 3) / 10` at frame `k` (`A2K` of it at control rate), `freq` 1000
+/// then 2000 from block 2, which the audio-rate filters ramp their coefficients to across the block.
+#[rustfmt::skip]
+const RESONANT: [(&str, f32, [u32; 20]); 6] = [
+    ("RLPF", 0.3, [
+        0xbbcbebd7, 0xbc7e1076, 0x3d2772cc, 0xbcb67b57, 0xbc9578e4, 0xbc8eb82e, 0xba2f0475,
+        0x3c2336d4, 0x3c1394bc, 0x3bcd28e7, 0xbc21b1e4, 0x3c34bfeb, 0xbb1004f4, 0xbc6a027e,
+        0xbbebe2df, 0xbad7ecce, 0xbe1ba6c4, 0xbe45cb61, 0x3d1a3015, 0xbcb43850,
+    ]),
+    ("RHPF", 0.3, [
+        0xbe8db3e1, 0xbe22b366, 0xbd219abe, 0xbe9557ff, 0xbe3ec2c7, 0xbda794a0, 0x3de2ac24,
+        0xbe57ef49, 0xbdd468ad, 0x3a8a697a, 0x3e563552, 0xbdced441, 0x3c806430, 0x3dfadadd,
+        0x3e922e6b, 0x3c9d4137, 0x3cbb9fe5, 0xbc111ec2, 0x3daf07b9, 0xbe848ca5,
+    ]),
+    ("BPF", 0.3, [
+        0xbc8b609c, 0xbcd1c2fb, 0xbabb01c5, 0x3c64c356, 0x3b94a2c2, 0xba4510a9, 0xbc240a73,
+        0x3a6f0e40, 0xbbad6b71, 0xbbefc345, 0x3b4a28f4, 0xbc5e8588, 0xbc8b1a0d, 0xbc3b8dec,
+        0x3cb344d8, 0xbc8dcbb2, 0xbe2f006c, 0x3b042011, 0xc0e0bc88, 0x418da344,
+    ]),
+    ("BRF", 0.3, [
+        0xbe90e390, 0xbe32946e, 0x3abb01c5, 0xbea0bfb5, 0xbe5171e3, 0xbdcb42ac, 0x3de14e1b,
+        0xbe4dbbdb, 0xbdc1f616, 0x3befc345, 0x3e49a429, 0xbdb0fc1c, 0x3c8b1a0d, 0x3de43e8a,
+        0x3e8e654c, 0x3c8dcbb2, 0xbe0432c8, 0xbe4edd4d, 0x40dd8954, 0xc18da344,
+    ]),
+    ("Resonz", 0.3, [
+        0xbc8ca5b3, 0xbcd38211, 0xbb35024d, 0x3c79e6cb, 0x3bb6fac7, 0x38aba810, 0xbc222f50,
+        0x38f201ad, 0xbbca62c4, 0xbc06c8eb, 0x3b3d3add, 0xbc6ea627, 0xbc93772b, 0xbc4885d5,
+        0x3cb83f99, 0xbc90c7e2, 0xbdfb8086, 0x3d91a35a, 0x3dbde08e, 0xbebe24aa,
+    ]),
+    ("Ringz", 0.05, [
+        0xbee4a5cb, 0xbf2f0f39, 0x3e004e14, 0x3f0b03a1, 0x3eb3a115, 0x3e81ed64, 0xbf30b944,
+        0x3e7f47e7, 0x3d18433b, 0xbd984e40, 0x3f1407d5, 0x3c98b038, 0xbe425e44, 0xbe917e40,
+        0xbe824c42, 0x3dd73db3, 0xbcdfd3d0, 0x3e3458ed, 0xbccdec9d, 0xbaa8b526,
+    ]),
+];
+
+#[test]
+fn resonant_filters_match_scsynth() {
+    let (u, c) = (
+        |unit| InputRef::Unit { unit, output: 0 },
+        InputRef::Constant,
+    );
+    for (name, param, expected) in RESONANT {
+        let (mut controller, _nrt, mut world) = engine(Options {
+            input_channels: 1,
+            ..Options::default()
+        });
+        let units = vec![
+            UnitSpec::new("In", Rate::Audio, vec![c(2.0)], 1),
+            UnitSpec::new("A2K", Rate::Control, vec![u(0)], 1),
+            UnitSpec::new(
+                name,
+                Rate::Audio,
+                vec![u(0), InputRef::Param(0), c(param)],
+                1,
+            ),
+            UnitSpec::new(
+                name,
+                Rate::Control,
+                vec![u(1), InputRef::Param(0), c(param)],
+                1,
+            ),
+            UnitSpec::new("DC", Rate::Audio, vec![u(3)], 1),
+            UnitSpec::new("Out", Rate::Audio, vec![c(0.0), u(2), u(4)], 0),
+        ];
+        let params = vec![Param::control("freq", 1000.0)];
+        controller.add_synthdef(SynthDef {
+            name: "r".to_string(),
+            params,
+            units,
+        });
+        let node = controller
+            .synth_new("r", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let (mut ar, mut kr) = (vec![], vec![]);
+        for b in 0..4 {
+            if b == 2 {
+                controller.set_control(node, 0, 2000.0).unwrap();
+            }
+            let input: Vec<f32> = (0..64)
+                .map(|j| (((b * 64 + j) % 7) as f32 - 3.0) / 10.0)
+                .collect();
+            let mut out = [0.0f32; 128];
+            world.fill_duplex(&mut out, 2, &input, 1);
+            ar.extend([0, 1, 31, 63].map(|i| out[2 * i].to_bits()));
+            kr.push(out[1].to_bits());
+        }
+        assert_eq!([ar, kr].concat(), expected, "{name}");
+    }
 }
