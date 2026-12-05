@@ -64,7 +64,7 @@ pub enum Command {
         /// Placement within the target group.
         action: AddAction,
     },
-    /// Set control parameter `param` of node `node` to `value`.
+    /// Set control parameter `param` of node `node` to `value`, unmapping it from any bus.
     SetControl {
         /// Target node's client id.
         node: i32,
@@ -92,10 +92,10 @@ pub enum Command {
         /// Control bus channel to read from, or `None` to unmap.
         bus: Option<u32>,
     },
-    /// Map audio-rate parameter `param` of node `node` to an audio bus, or unmap it (`bus = None`).
+    /// Map control parameter `param` of node `node` to an audio bus, or unmap it (`bus = None`).
     ///
-    /// While mapped, the parameter's audio wire takes the bus's block each control block (scsynth's
-    /// `/n_mapa`). Only meaningful for an `AudioControl` parameter.
+    /// While mapped, an `AudioControl` parameter reads the bus's block and any other parameter its
+    /// first sample, each control block (scsynth's `/n_mapa`).
     MapControlAudio {
         /// Target node's client id.
         node: i32,

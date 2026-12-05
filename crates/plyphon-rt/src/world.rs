@@ -606,15 +606,21 @@ impl World {
                     .set(bus as usize, next_block, value);
             }
             Command::MapControl { node, param, bus } => {
-                let World { tree, pool, .. } = self;
+                let World {
+                    tree, pool, buses, ..
+                } = self;
                 if let Some(graph) = tree.synth_mut(node) {
-                    graph.map_control(pool, param, bus);
+                    let num_buses = buses.control().num_channels();
+                    graph.map_control(pool, param, bus, false, num_buses);
                 }
             }
             Command::MapControlAudio { node, param, bus } => {
-                let World { tree, pool, .. } = self;
+                let World {
+                    tree, pool, buses, ..
+                } = self;
                 if let Some(graph) = tree.synth_mut(node) {
-                    graph.map_control_audio(pool, param, bus);
+                    let num_buses = buses.audio().num_channels();
+                    graph.map_control(pool, param, bus, true, num_buses);
                 }
             }
             Command::SetBuffer { index, buffer } => {
@@ -1102,9 +1108,9 @@ impl World {
         for m in cast_slice_mut::<u8, u32>(amap_bytes) {
             *m = u32::MAX;
         }
-        // Lag one-pole state (`_lag_bytes`) is deliberately not seeded here: the graph's first tick
-        // seeds it from the live value slot (scsynth's `LagControl_Ctor` runs at first calc), so a
-        // control set between creation and the first block starts already-lagged to its target.
+        // Lag one-pole state (`_lag_bytes`) and `AudioControl` state are deliberately not seeded
+        // here: the graph's first tick seeds them from the mapped value (scsynth's constructors run
+        // at first calc), so a control set between creation and the first block starts there.
 
         Ok(Graph::new(
             region,
