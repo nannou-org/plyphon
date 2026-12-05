@@ -971,6 +971,20 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    /// Input `i` as scsynth's `ZIN(i)` reads it: an audio input's calc-length slice, or the one value
+    /// of a control-rate or constant input, which a control-rate unit's one-sample calc reads. An
+    /// audio-rate unit reading a control-rate or constant input this way gets one value where scsynth
+    /// reads a block from past the input's `mScalarValue` (undefined behaviour).
+    pub fn signal(&self, i: usize) -> &'a [f32] {
+        let (sources, wires): (&'a [InputSource], &'a [f32]) = (self.sources, self.control_wires);
+        match &sources[i] {
+            InputSource::Audio(_) => self.audio(i),
+            InputSource::Control(w) => core::slice::from_ref(&wires[*w as usize]),
+            InputSource::Constant(v) => core::slice::from_ref(v),
+            InputSource::Demand(_) => &[],
+        }
+    }
+
     /// The single value of a constant or control-rate input `i`.
     ///
     /// An audio-rate input collapses to its first sample (scsynth's `IN0`). A demand-rate input has
