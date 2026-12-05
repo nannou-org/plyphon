@@ -103,7 +103,7 @@ struct PoolSlot<'a> {
 }
 
 impl AuxAlloc for PoolSlot<'_> {
-    fn alloc(&mut self, bytes: usize) -> bool {
+    fn alloc(&mut self, bytes: usize, silence: bool) -> bool {
         match self.slot {
             AuxSlot::Live(_) => true,
             AuxSlot::Failed => false,
@@ -113,7 +113,9 @@ impl AuxAlloc for PoolSlot<'_> {
                     true
                 }
                 None => {
-                    *self.slot = AuxSlot::Failed;
+                    if silence {
+                        *self.slot = AuxSlot::Failed;
+                    }
                     false
                 }
             },

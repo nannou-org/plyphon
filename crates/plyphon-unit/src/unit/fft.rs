@@ -69,8 +69,8 @@ impl Unit for Fft {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         // `FFTBase_Ctor` passes the buffer number through (`ZOUT0(0) = ZIN0(0)`, FFT_UGens.cpp:138)
         // before `FFT_Ctor` allocates, so a later constructor that sizes itself from the chain
-        // (`PV_JensenAndersen`) finds the buffer. A failed `scfft_create` then marks the unit done
-        // (`ClearFFTUnitIfMemFailed`).
+        // (`PV_JensenAndersen`) finds the buffer. A failed allocation or `scfft_create` then marks
+        // the unit done (`ClearFFTUnitIfMemFailed`, FFT_UGens.h:77-83).
         if self.fullsize != 0 {
             *ctx.outs.control(0) = ctx.ins.control(Self::BUFFER);
             if self.running == 0 {
@@ -104,10 +104,11 @@ impl Unit for Fft {
             1
         } as u32;
         // `m_inbuf`, then `scfft_create`'s transform buffer, which it refuses past
-        // `SC_FFT_ABSOLUTE_MAXSIZE` (SC_fftlib.cpp:273-274).
+        // `SC_FFT_ABSOLUTE_MAXSIZE` (SC_fftlib.cpp:273-274). Either failure leaves the unit to
+        // `init` (`ClearFFTUnitIfMemFailed`).
         let scfft = is_supported_size(fullsize);
         let floats = audiosize + if scfft { fullsize } else { 0 };
-        if aux.alloc(floats * core::mem::size_of::<f32>()) && scfft {
+        if aux.try_alloc(floats * core::mem::size_of::<f32>()) && scfft {
             aux.f32_mut()[..audiosize].fill(0.0);
             self.running = 1;
         }
@@ -174,10 +175,7 @@ impl UnitDef for FftCtor {
         if ctx.input_rates.len() <= Fft::WINSIZE {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(BuiltUnit {
-            cleared_output: -1.0,
-            ..unit_spec_pool(Fft::zeroed())
-        })
+        Ok(unit_spec_pool(Fft::zeroed()))
     }
 }
 

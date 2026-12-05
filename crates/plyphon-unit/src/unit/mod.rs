@@ -661,9 +661,10 @@ enum AuxInner<'a> {
 /// through [`Aux::alloc`].
 pub trait AuxAlloc {
     /// Allocate `bytes` for this unit unless it already has memory. Returns whether the unit now has
-    /// memory; `false` means the pool could not satisfy the request, and the engine silences the unit
-    /// (scsynth's `ClearUnitOnMemFailed`).
-    fn alloc(&mut self, bytes: usize) -> bool;
+    /// memory; `false` means the pool could not satisfy the request, and the engine then silences
+    /// the unit (scsynth's `ClearUnitOnMemFailed`) if `silence`, else leaves it running without
+    /// memory.
+    fn alloc(&mut self, bytes: usize, silence: bool) -> bool;
 
     /// This unit's memory: empty until [`alloc`](Self::alloc) succeeds.
     fn bytes(&mut self) -> &mut [u8];
@@ -690,9 +691,20 @@ impl<'a> Aux<'a> {
     /// request (or the unit cannot allocate): the unit then outputs silence for the rest of its life,
     /// as scsynth's `ClearUnitIfMemFailed` does.
     pub fn alloc(&mut self, bytes: usize) -> bool {
+        self.allocate(bytes, true)
+    }
+
+    /// [`alloc`](Self::alloc) for a unit that handles a failed allocation itself: the engine leaves
+    /// it running without memory, as scsynth's `ClearFFTUnitIfMemFailed` keeps the outputs its
+    /// constructor wrote.
+    pub fn try_alloc(&mut self, bytes: usize) -> bool {
+        self.allocate(bytes, false)
+    }
+
+    fn allocate(&mut self, bytes: usize, silence: bool) -> bool {
         match &mut self.inner {
             AuxInner::Bytes(b) => !b.is_empty(),
-            AuxInner::Pending(a) => a.alloc(bytes),
+            AuxInner::Pending(a) => a.alloc(bytes, silence),
         }
     }
 

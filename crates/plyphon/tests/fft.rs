@@ -424,14 +424,16 @@ fn an_fft_started_before_its_chain_buffer_stays_idle() {
 
 #[test]
 fn a_failed_fft_allocation_outputs_no_frames_and_marks_the_unit_done() {
-    // A unit pool too small for the FFT's rings: scsynth's `ClearFFTUnitIfMemFailed` switches the
-    // unit to `FFT_ClearUnitOutputs` (`-1`, so no downstream unit sees a frame) and sets its done
-    // flag, which `Done` reads.
+    // A unit pool too small for the FFT's buffers: scsynth's `ClearFFTUnitIfMemFailed` keeps the
+    // buffer number `FFTBase_Ctor` output, which `K2A` starts from, switches the unit to
+    // `FFT_ClearUnitOutputs` (`-1`, so no downstream unit sees a frame) and sets its done flag,
+    // which `Done` reads.
     let small = Options {
         unit_pool_bytes: 1024,
         ..opts()
     };
     let (out, _) = fft_signal(small, fft_signal_def(0.0, false), FFT_SIZE, true, 4096);
+    assert_eq!(out[0], 0.0, "buffer 0 from the constructor");
     assert!(out[64..].iter().all(|&s| s == -1.0), "no frames");
 
     let (_, events) = fft_signal(small, fft_signal_def(0.0, true), FFT_SIZE, true, 256);
