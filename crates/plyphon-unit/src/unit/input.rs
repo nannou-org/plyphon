@@ -20,9 +20,10 @@ use plyphon_dsp::{math, ops};
 ///
 /// `In.ar` reads a channel only if it was written *this* block (scsynth's `In_next_a` touched
 /// check), outputting zero otherwise - so a reader ordered before its writer, or whose writer was
-/// freed, hears silence rather than the last-written block frozen. `InFeedback` is the same unit
-/// with a `[used, age]` pair per channel in its aux memory: as scsynth's `InFeedback_next_a`, it
-/// also reads a channel written last block, for one-block-delay feedback, unless it read the
+/// freed, hears silence rather than the last-written block frozen. A reblocked graph judges each
+/// channel on its first tick (scsynth's `In_next_a_reblock` touched cache), kept as the `age` of
+/// a `[used, age]` pair per channel in the unit's aux memory. `InFeedback` is the same unit with
+/// `feedback` set: as scsynth's `InFeedback_next_a`, it also reads a channel written last block, for one-block-delay feedback, unless it read the
 /// channel in the block it was written, which then reads as silence once. A new bus number clears
 /// every channel's used mark. `In.kr` reads the control bus unconditionally, as scsynth's
 /// `In_next_k` does.
@@ -32,6 +33,8 @@ pub struct In {
     num_channels: u32,
     /// `0`/`1`: whether this reads the audio (`In.ar`) or control (`In.kr`) bus bank.
     audio: u32,
+    /// `0`/`1`: whether this also reads a channel written last block (`InFeedback`).
+    feedback: u32,
     /// The bus window, its bus number `NaN` before the first calc (`-1` for `InFeedback`).
     window: BusWindow,
 }
@@ -70,7 +73,13 @@ impl Unit for In {
                 let valid = ((fbus_channel + o as f32) as i32 as i64) < num_buses as i64;
                 let written = |n| unit::audio_in_touched(ctx.buses, ch, n);
                 let live = match flags.get_mut(o) {
-                    None => valid && written(ctx.buf_counter),
+                    None => false,
+                    Some([_, age]) if self.feedback == 0 => {
+                        if ctx.tick == 0 {
+                            *age = if written(ctx.buf_counter) { 0 } else { 2 };
+                        }
+                        valid && *age == 0
+                    }
                     Some([used, age]) => {
                         // How many blocks ago the channel was written, judged on the first tick.
                         if ctx.tick == 0 {
@@ -124,14 +133,11 @@ pub struct InCtor {
 impl UnitDef for InCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
         let audio = ctx.rate == Rate::Audio;
-        let flags = if self.feedback && audio {
-            ctx.num_outputs * 8
-        } else {
-            0
-        };
+        let flags = if audio { ctx.num_outputs * 8 } else { 0 };
         let state = In {
             num_channels: ctx.num_outputs as u32,
             audio: audio as u32,
+            feedback: self.feedback as u32,
             window: BusWindow {
                 fbus_channel: if self.feedback { -1.0 } else { f32::NAN },
                 first: 0,
