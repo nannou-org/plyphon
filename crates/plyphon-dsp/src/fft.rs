@@ -266,15 +266,18 @@ fn unpack(packed: &[f32], spec: &mut [Complex<f32>]) {
 }
 
 /// One cycle of a `kind` window of length `n` (periodic form, so applying it at both analysis and
-/// resynthesis sums to unity at 50% overlap).
+/// resynthesis sums to unity at 50% overlap), as scsynth's `scfft_create_fftwindow` builds it
+/// (SC_fftlib.cpp:146-173): the step is the float `pi / n` or `twopi / n`, widened to double.
 #[cfg(feature = "fft")]
 fn make_window(kind: WindowType, n: usize) -> Vec<f32> {
-    use core::f64::consts::{PI, TAU};
+    use core::f32::consts::{PI, TAU};
+    let step = if kind == WindowType::Hann { TAU } else { PI };
+    let winc = f64::from(step / n as f32);
     (0..n)
         .map(|i| match kind {
             WindowType::Rectangular => 1.0,
-            WindowType::Sine => math::sin(PI * i as f64 / n as f64) as f32,
-            WindowType::Hann => (0.5 - 0.5 * math::cos(TAU * i as f64 / n as f64)) as f32,
+            WindowType::Sine => math::sin(i as f64 * winc) as f32,
+            WindowType::Hann => (0.5 - 0.5 * math::cos(i as f64 * winc)) as f32,
         })
         .collect()
 }
@@ -351,6 +354,14 @@ mod tests {
         for (a, b) in orig.iter().zip(&back) {
             assert!((a - b).abs() < 1e-4, "round-trip drift: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn windows_step_by_scsynths_float_pi() {
+        // Two of `scfft_create_fftwindow`'s 16-point window values, from SC_fftlib.cpp at ad64eee.
+        let at = |kind, i: usize| FftTables::new().window(16, kind)[i].to_bits();
+        let got = [at(WindowType::Sine, 15), at(WindowType::Hann, 12)];
+        assert_eq!(got, [0x3e47c5bc, 0x3efffffe]);
     }
 
     #[test]

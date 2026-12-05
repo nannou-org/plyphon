@@ -416,7 +416,12 @@ fn fft_ifft_reconstructs_a_sine_over_a_local_buf() {
         ),
         out(4),
     ];
+    // `FFTBase_Ctor` sizes the chain by `buf->samples` (FFT_UGens.cpp:110): 512 stereo frames run
+    // the same 1024-point chain.
+    let mut stereo = units.clone();
+    stereo[0] = local_buf(2.0, FFT_SIZE as f32 / 2.0);
     let output = render(units, 12_288 / BLOCK);
+    assert_eq!(render(stereo, 12_288 / BLOCK), output);
     let tail = &output[8_192..];
     assert!(
         tail.iter().any(|s| s.abs() > 0.05),
@@ -436,6 +441,24 @@ fn fft_ifft_reconstructs_a_sine_over_a_local_buf() {
         (0.1..1.0).contains(&at),
         "reconstruction amplitude {at:.4} unreasonable for input amp 0.5"
     );
+}
+
+#[test]
+fn an_fft_keeps_the_chain_buffer_its_constructor_found() {
+    // `FFT_next` writes `m_fftsndbuf` and outputs `m_fftbufnum` (FFT_UGens.cpp:215-226), whatever its
+    // buffer input reads later: here a `Line` from the local buffer's number to past the buffers.
+    let local = MAX_BUFFERS as f32;
+    let line = vec![c(local), c(local + 9.0), c(0.01), c(0.0)];
+    let fft = vec![u(1), u(2), c(0.5), c(0.0), c(1.0), c(0.0)];
+    let units = vec![
+        local_buf(1.0, 1024.0),
+        UnitSpec::new("Line", Rate::Control, line, 1),
+        UnitSpec::new("SinOsc", Rate::Audio, vec![c(440.0), c(0.0)], 1),
+        UnitSpec::new("FFT", Rate::Control, fft, 1),
+        UnitSpec::new("K2A", Rate::Audio, vec![u(3)], 1),
+        out(4),
+    ];
+    assert!(render(units, 64)[2048..].contains(&local));
 }
 
 #[test]
