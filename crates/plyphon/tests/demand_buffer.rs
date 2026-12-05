@@ -190,7 +190,8 @@ fn dbufrd_reads_a_prefilled_buffer_and_loops() {
 
 #[test]
 fn dbufwr_writes_a_sequence_then_reads_back_through_play_buf() {
-    // Dbufwr(input: Dseq([0.5, 0.6, 0.7], 1), buf, phase: Dseries(inf, 0, 1), loop: 0): writes each
+    // Dbufwr(input: Dseq([0.5, 0.6, 0.7], 1), buf, phase: Dseries(inf, 0, 1), loop: 0), whose UGen
+    // inputs are bufnum, phase, input, loop as in scsynth: writes each
     // value at the next frame and passes it through. After the input exhausts, Duty holds the last
     // value (0.7). The buffer then reads back as [0.5, 0.6, 0.7, 0, 0, 0, 0, 0].
     let values = UnitSpec::new(
@@ -209,9 +210,9 @@ fn dbufwr_writes_a_sequence_then_reads_back_through_play_buf() {
         "Dbufwr",
         Rate::Demand,
         vec![
-            InputRef::Unit { unit: 0, output: 0 }, // input
             InputRef::Constant(0.0),               // bufnum
             InputRef::Unit { unit: 1, output: 0 }, // phase
+            InputRef::Unit { unit: 0, output: 0 }, // input
             InputRef::Constant(0.0),               // loop
         ],
         1,
