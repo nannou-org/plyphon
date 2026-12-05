@@ -35,7 +35,7 @@ use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_dsp::rng::Rng;
 use plyphon_dsp::wavetable::Wavetables;
 use plyphon_unit::graphdef::{
-    AudioParamState, BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, Span,
+    AudioParamState, BlockLayout, ConstructorUnit, GraphDef, LocalBufMeta, ParamSlot, Span,
 };
 use plyphon_unit::unit::{
     self, Aux, AuxAlloc, DemandAccess, DemandWorld, DoneAction, DoneState, InitCtx, Inputs,
@@ -317,61 +317,57 @@ impl Graph {
         let mut ctor_ops = block.node_ops.len();
         let mut seen = ctor_ops;
 
-        for tick in 0..num_ticks {
-            // The first block's first tick constructs every unit before the block's calc (below).
-            let first = first_block && tick == 0;
-            // The node's creation offset applies to the constructors and the first calc tick
-            // (`OffsetOut` delays the onset by it); later ticks/blocks start at the boundary.
-            let (sample_offset, subsample_offset) = match tick {
-                0 => (self.sample_offset, self.subsample_offset),
-                _ => (0, 0.0),
-            };
-
-            // The parameter units read each parameter through its map (scsynth's `mMapControls`):
-            // its value slot, a control bus, or the first sample of an audio bus (`mapin[i][0]`).
-            let maps = Maps {
-                control: pmaps,
-                audio: amaps,
-            };
-            // `Control`/`TrigControl`: the mapped value, every tick.
-            for cp in def.control_params() {
-                let value = maps.read(block.buses, ctrl, cp.param, cp.value_slot);
-                ctrl[cp.wire as usize] = value;
+        // The parameter units (scsynth's `Control`, `TrigControl`, `LagControl` and `AudioControl`)
+        // at one place in the SynthDef, over one tick: their constructors' single sample when
+        // `ctor`, else their calc. Each reads its parameter through its map (`mMapControls`): its
+        // value slot, a control bus, or the first sample of an audio bus (`mapin[i][0]`).
+        let slope_factor = block.audio.slope_factor;
+        let buf_counter = block.buf_counter;
+        let params = |slot: &ParamSlot,
+                      ctor: bool,
+                      tick: usize,
+                      buses: &Buses,
+                      maps: Maps<'_>,
+                      ctrl: &mut [f32],
+                      audio: &mut [f32],
+                      lag_state: &mut [f32],
+                      audio_state: &mut [AudioParamState]| {
+            // `Control`/`TrigControl`: the mapped value, or 0 from `TrigControl_Ctor`.
+            let [start, end] = slot.control.map(|i| i as usize);
+            for cp in &def.control_params()[start..end] {
+                let value = maps.read(buses, ctrl, cp.param, cp.value_slot);
+                ctrl[cp.wire as usize] = if ctor && cp.trig { 0.0 } else { value };
             }
             // `LagControl`: one one-pole step toward the mapped value per World block, on its first
             // tick, flushed with `zapgremlins` so it settles to exactly 0. The constructor seeds the
-            // state from the mapped value and takes one step itself, so a synth starts at the value
-            // set before its first block.
+            // state from the mapped value before its step.
             if tick == 0 {
-                for (lp, y1) in def.lag_params().iter().zip(lag_state.iter_mut()) {
-                    let z = maps.read(block.buses, ctrl, lp.param, lp.value_slot);
-                    if first {
+                let [start, end] = slot.lag.map(|i| i as usize);
+                let lags = def.lag_params()[start..end].iter();
+                for (lp, y1) in lags.zip(lag_state[start..end].iter_mut()) {
+                    let z = maps.read(buses, ctrl, lp.param, lp.value_slot);
+                    if ctor {
                         *y1 = z;
-                        *y1 = ops::zapgremlins(z + lp.b1 * (*y1 - z));
                     }
-                    if calc {
-                        *y1 = ops::zapgremlins(z + lp.b1 * (*y1 - z));
-                    }
+                    *y1 = ops::zapgremlins(z + lp.b1 * (*y1 - z));
                     ctrl[lp.wire as usize] = *y1;
                 }
             }
             // `AudioControl`: the param's audio wire holds its value, ramps across the block to a
             // mapped control bus, or copies this tick's slice of a mapped audio bus.
-            for (ap, st) in def.audio_params().iter().zip(audio_state.iter_mut()) {
-                let dst = &mut audio[ap.wire as usize * bs..][..bs];
+            let len = if ctor { 1 } else { bs };
+            let [start, end] = slot.audio.map(|i| i as usize);
+            let audios = def.audio_params()[start..end].iter();
+            for (ap, st) in audios.zip(audio_state[start..end].iter_mut()) {
+                let dst = &mut audio[ap.wire as usize * bs..][..len];
                 let map = maps.get(ap.param);
                 // A new map of the `AudioControl`'s output 0 clears the used mark of every output.
                 let watched = maps.get(ap.head);
-                // The constructor starts the ramp at the mapped value, and its one-sample calc steps
-                // it by nothing (so an infinite value becomes NaN).
-                if first {
-                    st.prev_val = maps.read(block.buses, ctrl, ap.param, ap.value_slot);
+                // The constructor starts the ramp at the mapped value.
+                if ctor {
+                    st.prev_val = maps.read(buses, ctrl, ap.param, ap.value_slot);
                     st.used = 0;
                     st.prev_bus = watched;
-                    if num_ticks == 1 && map[0] != u32::MAX {
-                        let next = unit::control_in(block.buses, map[0] as usize);
-                        st.prev_val += (next - st.prev_val) * block.audio.slope_factor as f32;
-                    }
                 }
                 if st.prev_bus != watched {
                     st.used = 0;
@@ -386,8 +382,8 @@ impl Graph {
                         // reblocked graph judges the bus on its first tick.
                         let bus = bus as usize;
                         if tick == 0 {
-                            let written = |n| unit::audio_in_touched(block.buses, bus, n);
-                            st.age = match block.buf_counter {
+                            let written = |n| unit::audio_in_touched(buses, bus, n);
+                            st.age = match buf_counter {
                                 n if written(n) => 0,
                                 n if written(n.wrapping_sub(1)) => 1,
                                 _ => 2,
@@ -395,10 +391,10 @@ impl Graph {
                         }
                         if st.age == 0 || st.age == 1 && st.used == 0 {
                             // This tick's World-rate samples, zero-order-held up to the graph rate.
-                            let chan = unit::audio_in(block.buses, bus);
+                            let chan = unit::audio_in(buses, bus);
                             let off = tick * bs / resample;
                             if resample == 1 {
-                                dst.copy_from_slice(&chan[off..off + bs]);
+                                dst.copy_from_slice(&chan[off..off + len]);
                             } else {
                                 for (j, slot) in dst.iter_mut().enumerate() {
                                     *slot = chan[off + j / resample];
@@ -415,11 +411,11 @@ impl Graph {
                         }
                     }
                     [bus, _] => {
-                        let next = unit::control_in(block.buses, bus as usize);
+                        let next = unit::control_in(buses, bus as usize);
                         let cur = st.prev_val;
                         if num_ticks == 1 {
                             // An accumulated ramp, whose end the next block's ramp starts from.
-                            let slope = (next - cur) * block.audio.slope_factor as f32;
+                            let slope = (next - cur) * slope_factor as f32;
                             let mut v = cur;
                             for slot in dst.iter_mut() {
                                 *slot = v;
@@ -429,7 +425,7 @@ impl Graph {
                         } else {
                             // Reblocked, each sample is computed from the World block's slope and
                             // the next block's ramp starts from the bus value.
-                            let slope = ((next - cur) as f64 * block.audio.slope_factor) as f32;
+                            let slope = ((next - cur) as f64 * slope_factor) as f32;
                             for (j, slot) in dst.iter_mut().enumerate() {
                                 *slot = cur + slope * ((tick * bs + j) / resample) as f32;
                             }
@@ -440,6 +436,17 @@ impl Graph {
                     }
                 }
             }
+        };
+
+        for tick in 0..num_ticks {
+            // The first block's first tick constructs every unit before the block's calc (below).
+            let first = first_block && tick == 0;
+            // The node's creation offset applies to the constructors and the first calc tick
+            // (`OffsetOut` delays the onset by it); later ticks/blocks start at the boundary.
+            let (sample_offset, subsample_offset) = match tick {
+                0 => (self.sample_offset, self.subsample_offset),
+                _ => (0, 0.0),
+            };
 
             if tracing && tick == 0 {
                 push_trace(
@@ -454,11 +461,60 @@ impl Graph {
             // earlier constructor wrote - and writes one sample of each output; a demand unit's
             // constructor resets it (`next(unit, 0)`). Then every calc unit runs the block, except a
             // scalar-rate one: scsynth calculates it only in its constructor, leaving it out of the
-            // calc list.
+            // calc list. The parameter units construct and calc where the SynthDef lists them.
             let construct_order = if first { def.constructor_units() } else { &[] };
             let calc_units = if calc { def.units().len() } else { 0 };
-            for step in 0..construct_order.len() + calc_units {
+            let steps = construct_order.len() + calc_units;
+            let slots = def.param_slots();
+            let (mut next_ctor, mut next_calc) = (0, 0);
+            for step in 0..=steps {
                 let construct = step < construct_order.len();
+                let calc_step = step.checked_sub(construct_order.len()).filter(|_| calc);
+                while let Some(slot) = slots
+                    .get(next_ctor)
+                    .filter(|s| first && s.ctor_step as usize <= step)
+                {
+                    let maps = Maps {
+                        control: pmaps,
+                        audio: amaps,
+                    };
+                    params(
+                        slot,
+                        true,
+                        tick,
+                        block.buses,
+                        maps,
+                        ctrl,
+                        audio,
+                        lag_state,
+                        audio_state,
+                    );
+                    next_ctor += 1;
+                }
+                while let Some(slot) = slots
+                    .get(next_calc)
+                    .filter(|s| calc_step.is_some_and(|c| s.calc_step as usize <= c))
+                {
+                    let maps = Maps {
+                        control: pmaps,
+                        audio: amaps,
+                    };
+                    params(
+                        slot,
+                        false,
+                        tick,
+                        block.buses,
+                        maps,
+                        ctrl,
+                        audio,
+                        lag_state,
+                        audio_state,
+                    );
+                    next_calc += 1;
+                }
+                if step == steps {
+                    break;
+                }
                 let i = match construct_order.get(step) {
                     None => step - construct_order.len(),
                     Some(&ConstructorUnit::Calc(index)) => index as usize,

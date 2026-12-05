@@ -19,7 +19,7 @@ use plyphon_dsp::math;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_unit::error::BuildError;
 use plyphon_unit::graphdef::{
-    AudioParam, ConstructorUnit, ControlParam, GraphDef, LagParam, OutputWire, UnitVtbl,
+    AudioParam, ConstructorUnit, ControlParam, GraphDef, LagParam, OutputWire, ParamSlot, UnitVtbl,
     build_layout,
 };
 use plyphon_unit::unit::demand::{BuiltDemandUnit, DemandVtbl, MAX_DEMAND_DEPTH, MAX_DEMAND_STATE};
@@ -61,6 +61,9 @@ pub struct Param {
     /// This parameter's output index on its control UGen, `0` for a UGen of its own. A multi-output
     /// `AudioControl` forgets which buses it read when the map of its output 0 changes.
     pub channel: u32,
+    /// How many of the def's units come before its control UGen: scsynth constructs and calcs the
+    /// control in that place. `0` for a control listed first.
+    pub position: u32,
 }
 
 impl Param {
@@ -73,6 +76,7 @@ impl Param {
             is_trig: false,
             lag: None,
             channel: 0,
+            position: 0,
         }
     }
 
@@ -86,6 +90,7 @@ impl Param {
             is_trig: false,
             lag: None,
             channel: 0,
+            position: 0,
         }
     }
 
@@ -98,6 +103,7 @@ impl Param {
             is_trig: true,
             lag: None,
             channel: 0,
+            position: 0,
         }
     }
 
@@ -110,6 +116,7 @@ impl Param {
             is_trig: false,
             lag: Some(lag),
             channel: 0,
+            position: 0,
         }
     }
 }
@@ -336,12 +343,41 @@ impl SynthDef {
                     param: p as u32,
                     value_slot,
                     wire,
+                    trig: param.is_trig,
                 });
                 if param.is_trig {
                     trig_params.push(value_slot);
                 }
             }
         }
+
+        // Each control UGen constructs and calcs where the SynthDef lists it (scsynth's `mUnits`
+        // order): the param lists, sorted by place, split into one slot per place.
+        let position = |p: u32| {
+            self.params[p as usize]
+                .position
+                .min(self.units.len() as u32)
+        };
+        control_params.sort_by_key(|cp| position(cp.param));
+        lag_params.sort_by_key(|lp| position(lp.param));
+        audio_params.sort_by_key(|ap| position(ap.param));
+        let mut places: Vec<u32> = (0..num_params as u32).map(position).collect();
+        places.sort_unstable();
+        places.dedup();
+        fn range<T>(list: &[T], place: u32, at: impl Fn(&T) -> u32) -> [u32; 2] {
+            let end = |inclusive| list.partition_point(|x| at(x) < place + inclusive);
+            [end(0) as u32, end(1) as u32]
+        }
+        let param_slots: Vec<ParamSlot> = places
+            .into_iter()
+            .map(|place| ParamSlot {
+                ctor_step: place,
+                calc_step: calc_index[..place as usize].iter().flatten().count() as u32,
+                control: range(&control_params, place, |cp| position(cp.param)),
+                lag: range(&lag_params, place, |lp| position(lp.param)),
+                audio: range(&audio_params, place, |ap| position(ap.param)),
+            })
+            .collect();
 
         // Pass 1: assign a wire to each (unit, output) of the *calc* units by rate. Audio outputs go
         // to audio wires (after the audio param wires); control/scalar outputs go to control wires
@@ -669,6 +705,7 @@ impl SynthDef {
             audio_params.into_boxed_slice(),
             trig_params.into_boxed_slice(),
             lag_params.into_boxed_slice(),
+            param_slots.into_boxed_slice(),
             num_local_bufs,
             num_pool_slots as usize,
             num_params,

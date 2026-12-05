@@ -78,6 +78,24 @@ fn trig_control_default_fires_on_first_block() {
     assert_eq!(one(&mut world), 0.0, "then resets to 0");
 }
 
+/// The constructors read each control's constructor output: `TrigControl_Ctor`'s 0, and
+/// `LagControl_Ctor`'s one step, which zaps 2e15 to 0. So `Ramp.ar(c)` starts at 0 though `c` is 1
+/// or 2e15 in its first block (by hand from scsynth's IOUGens.cpp and FilterUGens.cpp).
+#[test]
+fn constructors_read_a_control_constructor_output() {
+    for param in [Param::trig("t", 1.0), Param::lag("l", 2e15, 1.0)] {
+        let (mut controller, _nrt, mut world) = engine(opts());
+        let mut ramp = def("ramp", param);
+        let inputs = vec![InputRef::Param(0), InputRef::Constant(1.0)];
+        ramp.units[0] = UnitSpec::new("Ramp", Rate::Audio, inputs, 1);
+        controller.add_synthdef(ramp);
+        controller
+            .synth_new("ramp", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        assert_eq!(one(&mut world), 0.0);
+    }
+}
+
 #[test]
 fn lag_control_dezippers_a_step() {
     let (mut controller, _nrt, mut world) = engine(opts());
@@ -230,4 +248,29 @@ fn n_mapa_reads_an_audio_bus_first_sample() {
         }
         assert_eq!(firsts, expected);
     }
+}
+
+/// scsynth constructs and calcs a control UGen where the SynthDef lists it (`Graph_FirstCalc`,
+/// `Graph_Calc`, SC_Graph.cpp:668-675, 706-756), so a control mapped to control bus 3 and listed
+/// after a `ReplaceOut.kr(3, 7)` reads 7 in the first block (by hand from the C++).
+#[test]
+fn a_control_runs_at_its_place_in_the_synthdef() {
+    let (mut controller, _nrt, mut world) = engine(opts());
+    let mut def = def(
+        "late",
+        Param {
+            position: 1,
+            ..Param::control("c", 0.0)
+        },
+    );
+    let write = vec![InputRef::Constant(3.0), InputRef::Constant(7.0)];
+    def.units
+        .insert(0, UnitSpec::new("ReplaceOut", Rate::Control, write, 0));
+    def.units[2].inputs[1] = InputRef::Unit { unit: 1, output: 0 };
+    controller.add_synthdef(def);
+    let node = controller
+        .synth_new("late", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    controller.map_control(node, 0, Some(3)).unwrap();
+    assert_eq!(one(&mut world), 7.0);
 }
