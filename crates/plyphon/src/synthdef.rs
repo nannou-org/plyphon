@@ -26,16 +26,16 @@ use plyphon_unit::unit::registry::{BuildContext, UnitRegistry};
 use plyphon_unit::unit::{BuiltUnit, InputSource};
 
 /// `ln(0.001)` - scsynth's -60 dB decay target for lag coefficients.
-const LOG001: f32 = -6.907_755;
+const LOG001: f64 = -6.907_755_278_982_137;
 
 /// A `LagControl` one-pole coefficient: the per-control-block multiplier that decays to 0.001 of a
-/// step over `lag` seconds (`0` - immediate - for a non-positive lag). scsynth computes this from the
-/// *control* rate, since the lag updates once per block.
-fn lag_coef(lag: f32, control_rate: f32) -> f32 {
-    if lag > 0.0 {
-        math::exp(LOG001 / (lag * control_rate))
-    } else {
+/// step over `lag` seconds. As scsynth's `LagControl_Ctor`, it is computed in double precision from
+/// the World's control rate, and is `0` (immediate) only for a zero lag.
+fn lag_coef(lag: f32, control_rate: f64) -> f32 {
+    if lag == 0.0 {
         0.0
+    } else {
+        math::exp(LOG001 / (lag as f64 * control_rate)) as f32
     }
 }
 
@@ -295,7 +295,7 @@ impl SynthDef {
         let mut audio_params: Vec<AudioParam> = Vec::new();
         let mut trig_params: Vec<u32> = Vec::new();
         let mut lag_params: Vec<LagParam> = Vec::new();
-        let control_rate = control.sample_rate as f32;
+        let control_rate = control.sample_rate;
         for (p, param) in self.params.iter().enumerate() {
             let value_slot = param_wires[p];
             if param.rate == Rate::Audio {

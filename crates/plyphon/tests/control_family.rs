@@ -81,19 +81,17 @@ fn trig_control_default_fires_on_first_block() {
 fn lag_control_dezippers_a_step() {
     let (mut controller, _nrt, mut world) = engine(opts());
     let lag = 0.01; // seconds
-    controller.add_synthdef(def("lag", Param::lag("f", 0.0, lag)));
+    controller.add_synthdef(def("lag", Param::lag("f", 1.0, lag)));
     let node = controller
         .synth_new("lag", ROOT_GROUP_ID, AddAction::Tail)
         .unwrap();
 
-    assert_eq!(one(&mut world), 0.0, "holds at the seeded default");
-    controller.set_control(node, 0, 1.0).unwrap();
-    // First block after the step: a partial one-pole move, not the full target.
+    assert_eq!(one(&mut world), 1.0, "holds at the seeded default");
+    controller.set_control(node, 0, 0.0).unwrap();
+    // First block after the step: a partial one-pole move to `b1`, which scsynth computes in double
+    // precision (compiled scsynth's bits).
     let first = one(&mut world);
-    assert!(
-        first > 0.0 && first < 0.95,
-        "de-zippers, not instant: got {first}"
-    );
+    assert_eq!(first.to_bits(), 0x3ecbd4b4, "de-zippers, not instant");
     // After ~lag seconds (lag * controlRate blocks) it settles to within 0.1% - the -60 dB target.
     // This also confirms the coefficient uses the *control* rate: at audio rate it would barely move
     // over the same span.
@@ -104,7 +102,7 @@ fn lag_control_dezippers_a_step() {
         last = one(&mut world);
     }
     assert!(
-        last > 0.99,
+        last < 0.01,
         "settles toward the target after the lag time: got {last}"
     );
 }
