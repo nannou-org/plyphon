@@ -535,11 +535,17 @@ fn hpz1_kr_reads_a_control_rate_input() {
     let unit =
         |name, rate, unit| UnitSpec::new(name, rate, vec![InputRef::Unit { unit, output: 0 }], 1);
     let (hpz1, dc) = (unit("HPZ1", Rate::Control, 0), unit("DC", Rate::Audio, 1));
-    let units = vec![
+    let mut units = vec![
         UnitSpec::new("Line", Rate::Control, line, 1),
         hpz1,
         dc,
         out(2),
     ];
-    assert!(run(units).iter().all(|&s| s == 0.5));
+    assert!(run(units.clone()).iter().all(|&s| s == 0.5));
+    // `FOS.kr(x, 1, -1, 0)` differences it to 1 (compiled scsynth's `FOS_next_1`).
+    units[1].name = "FOS".to_string();
+    units[1]
+        .inputs
+        .extend([1.0, -1.0, 0.0].map(InputRef::Constant));
+    assert!(run(units).iter().all(|&s| s == 1.0));
 }

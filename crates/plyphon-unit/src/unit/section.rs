@@ -40,7 +40,7 @@ impl Unit for FOS {
         let a1 = ctx.ins.control(Self::A1) as f64;
         let b1 = ctx.ins.control(Self::B1) as f64;
         let mut y1 = self.y1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let y0 = x as f64 + b1 * y1;
             *o = (a0 * y0 + a1 * y1) as f32;
             y1 = y0;
@@ -90,7 +90,7 @@ impl Unit for SOS {
         let b1 = ctx.ins.control(Self::B1) as f64;
         let b2 = ctx.ins.control(Self::B2) as f64;
         let (mut y1, mut y2) = (self.y1, self.y2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let y0 = x as f64 + b1 * y1 + b2 * y2;
             *o = (a0 * y0 + a1 * y1 + a2 * y2) as f32;
             y2 = y1;

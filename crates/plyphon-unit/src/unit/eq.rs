@@ -84,7 +84,7 @@ impl Unit for Formlet {
         }
         let (b01, b02, b11, b12) = (self.b01, self.b02, self.b11, self.b12);
         let (mut y01, mut y02, mut y11, mut y12) = (self.y01, self.y02, self.y11, self.y12);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let ain = x as f64;
             let y00 = ain + b01 * y01 + b02 * y02;
             let y10 = ain + b11 * y11 + b12 * y12;
@@ -172,7 +172,7 @@ impl Unit for MidEQ {
         }
         let (a0, b1, b2) = (self.a0, self.b1, self.b2);
         let (mut y1, mut y2) = (self.y1, self.y2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let zin = x as f64;
             let y0 = zin + b1 * y1 + b2 * y2;
             *o = (zin + a0 * (y0 - y2)) as f32;

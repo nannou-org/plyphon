@@ -65,7 +65,7 @@ impl Unit for MoogFF {
             s4 = 0.0;
         }
         let b04 = b0 * b0 * b0 * b0;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(Self::IN)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(Self::IN)) {
             let acc = s4 + b0 * (s3 + b0 * (s2 + b0 * s1));
             let x = x as f64;
             let outs = (b04 * x + acc) / (1.0 + b04 * k);
