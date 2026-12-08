@@ -332,7 +332,7 @@ impl<'a> DemandCtx<'a> {
                 Op::Produce,
             ),
             InputSource::Constant(v) => v,
-            InputSource::Control(w) => self.control_wires[w as usize],
+            InputSource::Control(w) | InputSource::Scalar(w) => self.control_wires[w as usize],
             InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size],
         }
     }

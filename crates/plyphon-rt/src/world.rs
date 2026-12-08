@@ -296,7 +296,7 @@ impl World {
         let mut frame = 0;
         while frame < frames {
             if self.block_frames_emitted >= self.block_size {
-                if in_channels > 0 {
+                {
                     let avail = (frames - frame).min(self.block_size);
                     // Clamp to the input actually supplied: a host passing fewer input frames than
                     // output frames deposits the short (possibly empty) tail - which `write_input`
@@ -315,7 +315,7 @@ impl World {
             let n = avail.min(frames - frame);
             let offset = self.block_frames_emitted;
             for c in 0..out_channels {
-                if c < out_bus_channels {
+                if c < out_bus_channels && self.buses.audio().is_touched(c, self.buf_counter) {
                     let chan = self.buses.audio().channel(c);
                     for i in 0..n {
                         output[(frame + i) * out_channels + c] = chan[offset + i];
@@ -332,7 +332,7 @@ impl World {
     }
 
     /// Compute one control block: drain commands, run the tree (which applies done actions as it
-    /// goes), silence untouched output channels.
+    /// goes).
     fn run_one_block(&mut self) {
         self.drain_commands();
         self.apply_due_scheduled();
@@ -376,7 +376,6 @@ impl World {
         let mut changes = core::mem::take(&mut self.freed_nodes);
         changes.clear();
         self.tree.process(&mut block, &mut changes);
-        self.buses.silence_untouched_outputs(self.buf_counter);
         self.drain_freed(&mut changes);
         self.freed_nodes = changes;
         self.drain_triggers();
@@ -608,13 +607,13 @@ impl World {
             Command::MapControl { node, param, bus } => {
                 let World { tree, pool, .. } = self;
                 if let Some(graph) = tree.synth_mut(node) {
-                    graph.map_control(pool, param, bus);
+                    graph.map_control(pool, param, bus, false, self.buses.control().num_channels());
                 }
             }
             Command::MapControlAudio { node, param, bus } => {
                 let World { tree, pool, .. } = self;
                 if let Some(graph) = tree.synth_mut(node) {
-                    graph.map_control_audio(pool, param, bus);
+                    graph.map_control(pool, param, bus, true, self.buses.audio().num_channels());
                 }
             }
             Command::SetBuffer { index, buffer } => {
@@ -1062,7 +1061,7 @@ impl World {
             local_bytes,
             lbuf_meta_bytes,
             amap_bytes,
-            _lag_bytes,
+            audio_control_bytes,
         ] = match buf.get_disjoint_mut([
             layout.state.range(),
             layout.demand_state.range(),
@@ -1073,7 +1072,7 @@ impl World {
             layout.local.range(),
             layout.local_buf_meta.range(),
             layout.amaps.range(),
-            layout.lag_state.range(),
+            layout.audio_control.range(),
         ]) {
             Ok(spans) => spans,
             // Impossible for a compiler-produced layout, but fail this one `/s_new` (the caller
@@ -1102,9 +1101,7 @@ impl World {
         for m in cast_slice_mut::<u8, u32>(amap_bytes) {
             *m = u32::MAX;
         }
-        // Lag one-pole state (`_lag_bytes`) is deliberately not seeded here: the graph's first tick
-        // seeds it from the live value slot (scsynth's `LagControl_Ctor` runs at first calc), so a
-        // control set between creation and the first block starts already-lagged to its target.
+        audio_control_bytes.fill(0);
 
         Ok(Graph::new(
             region,

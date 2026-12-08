@@ -65,19 +65,15 @@ fn audio_control_follows_n_map() {
     let node = controller
         .synth_new("ac", ROOT_GROUP_ID, AddAction::Tail)
         .unwrap();
-    // /n_map the audio param to control bus 0: the bus fills the value slot, which fills the wire.
     controller.set_control_bus(0, 0.5).unwrap();
     controller.map_control(node, 0, Some(0)).unwrap();
-
-    assert!(
-        (one(&mut world) - 0.5).abs() < 1e-6,
-        "mapped bus value reaches the audio wire"
-    );
-    controller.set_control_bus(0, 0.9).unwrap();
-    assert!(
-        (one(&mut world) - 0.9).abs() < 1e-6,
-        "the audio param tracks the control bus"
-    );
+    assert_eq!(one(&mut world), 0.5);
+    controller.set_control_bus(0, 1.0).unwrap();
+    let mut ramp = [0.0; BLOCK];
+    world.fill(&mut ramp, 1);
+    assert_eq!([ramp[0], ramp[32], ramp[63]], [0.5, 0.75, 0.9921875]);
+    controller.set_control(node, 0, 0.25).unwrap();
+    assert_eq!(one(&mut world), 0.25);
 }
 
 #[test]
