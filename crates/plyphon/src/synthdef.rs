@@ -57,6 +57,8 @@ pub struct Param {
     pub lag: Option<f32>,
     /// Number of ordinary units before this control UGen.
     pub position: usize,
+    /// Output index on a multi-output control UGen.
+    pub output_index: usize,
 }
 
 impl Param {
@@ -69,6 +71,7 @@ impl Param {
             is_trig: false,
             lag: None,
             position: 0,
+            output_index: 0,
         }
     }
 
@@ -82,6 +85,7 @@ impl Param {
             is_trig: false,
             lag: None,
             position: 0,
+            output_index: 0,
         }
     }
 
@@ -94,6 +98,7 @@ impl Param {
             is_trig: true,
             lag: None,
             position: 0,
+            output_index: 0,
         }
     }
 
@@ -106,6 +111,7 @@ impl Param {
             is_trig: false,
             lag: Some(lag),
             position: 0,
+            output_index: 0,
         }
     }
 }
@@ -321,6 +327,7 @@ impl SynthDef {
                         wire,
                     },
                     trigger: spec.is_trig,
+                    first: param.saturating_sub(spec.output_index),
                     lag: spec.lag.map(|lag| lag_coef(lag, control.sample_rate)),
                 },
             ));

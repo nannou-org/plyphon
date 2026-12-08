@@ -93,7 +93,7 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
                 if param >= 0 {
                     param_of.insert((i as u32, output as u32), param as u32);
                     param_rate.insert(param as u32, rate(out_rate));
-                    param_position.insert(param as u32, next as usize);
+                    param_position.insert(param as u32, (next as usize, output));
                     if ugen.name == "TrigControl" {
                         param_trig.insert(param as u32);
                     }
@@ -126,7 +126,8 @@ fn convert(def: &scgf::SynthDef) -> Result<SynthDef, ReadError> {
                 .unwrap_or(Rate::Control),
             is_trig: param_trig.contains(&(i as u32)),
             lag: param_lag.get(&(i as u32)).copied(),
-            position: param_position.get(&(i as u32)).copied().unwrap_or(0),
+            position: param_position.get(&(i as u32)).map_or(0, |p| p.0),
+            output_index: param_position.get(&(i as u32)).map_or(0, |p| p.1),
         })
         .collect();
     for named in &def.param_names {
