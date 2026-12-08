@@ -20,11 +20,10 @@ impl DemandUnit for Dbufrd {
     }
 
     fn produce(&mut self, ctx: &mut DemandCtx<'_>) -> f32 {
-        let loop_input = ctx.demand_at_sample(2);
-        let looping = loop_input as i32 != 0 || loop_input.is_nan();
-        let fbufnum = ctx.demand_at_sample(0);
+        let looping = ctx.buffer_loop(2);
+        let fbufnum = ctx.demand(0);
         if fbufnum.is_nan() {
-            return fbufnum;
+            return f32::NAN;
         }
         let bufnum = ctx.buffer_number(fbufnum);
         let Some(buffer) = ctx.buffer(bufnum).filter(|buffer| buffer.num_frames() > 0) else {
@@ -33,14 +32,15 @@ impl DemandUnit for Dbufrd {
         };
         let limit = (buffer.num_frames() - usize::from(!looping)) as f64;
         let channels = buffer.num_channels();
-        let phase = ctx.demand_at_sample(1);
+        let phase = ctx.demand(1);
         if phase.is_nan() {
-            return phase;
+            return f32::NAN;
         }
         let (frame, done) = sc_loop(phase as f64, limit, looping);
         if done {
             ctx.mark_done();
         }
+        // A non-finite wrapped phase has no native frame index. Rust maps NaN to frame zero.
         let index = frame as usize * channels;
         ctx.buffer(bufnum)
             .map_or(0.0, |buffer| buffer.data()[index])

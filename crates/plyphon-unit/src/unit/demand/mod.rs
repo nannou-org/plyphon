@@ -321,11 +321,12 @@ impl<'a> DemandCtx<'a> {
     /// Demand the next value of input `k` (scsynth's `DEMANDINPUT_A`). A nested demand unit is pulled
     /// recursively; a constant or wire input just returns its current value.
     pub fn demand(&mut self, k: usize) -> f32 {
-        self.read_input(k, Op::Produce(self.sample), 0)
+        self.read_input(k, Op::Produce(self.sample), self.sample)
     }
 
-    fn demand_at_sample(&mut self, k: usize) -> f32 {
-        self.read_input(k, Op::Produce(self.sample), self.sample)
+    // DEMANDINPUT and the non-demand IN0 paths read at sample zero.
+    fn demand_first_sample(&mut self, k: usize) -> f32 {
+        self.read_input(k, Op::Produce(0), 0)
     }
 
     fn read_reset_input(&mut self, k: usize) -> f32 {
@@ -377,7 +378,7 @@ impl<'a> DemandCtx<'a> {
         self.read_reset_input(loop_input);
         let number = self.read_reset_input(0);
         if number.is_nan() {
-            self.reset_output = Some(number);
+            self.reset_output = Some(f32::NAN);
         } else if self.buffer(self.buffer_number(number)).is_none() {
             self.reset_output = Some(0.0);
             self.mark_done();
@@ -388,7 +389,15 @@ impl<'a> DemandCtx<'a> {
         }
     }
 
+    fn buffer_loop(&mut self, k: usize) -> bool {
+        let value = self.demand(k);
+        // On x86-64, the native cast gives INT32_MIN for NaN. Rust's cast gives zero.
+        value as i32 != 0 || value.is_nan()
+    }
+
     fn buffer_number(&self, value: f32) -> usize {
+        // The native signed cast clamps overflow to buffer zero on x86-64.
+        // Rust's unsigned cast reaches the same fallback when the index exceeds capacity.
         let number = value.max(0.0) as usize;
         if number >= self.buffers.capacity() + self.local_bufs.len() {
             0

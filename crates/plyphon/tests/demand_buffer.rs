@@ -313,10 +313,15 @@ fn demand_inputs_read_an_audio_input_at_the_consumer_sample() {
     let phase = InputRef::Unit { unit: 0, output: 0 };
     let dbufrd = UnitSpec::new("Dbufrd", Rate::Demand, vec![k(0.0), phase, k(1.0)], 1);
     let (mut controller, _nrt, mut world, _) =
-        start(drive_with_duty("at", vec![phasor, dbufrd], 1));
+        start(drive_with_duty("at", vec![phasor.clone(), dbufrd], 1));
     let frames = (0..512).map(|i| i as f32).collect();
     let buffer = Buffer::from_interleaved(frames, 1, SR);
     controller.buffer_set(0, Box::new(buffer)).unwrap();
     let out = render(&mut world, SEG * 4);
     assert_eq!([1, 2, 3].map(|k| segment(&out, k)), [97.0, 193.0, 289.0]);
+
+    let series = UnitSpec::new("Dseries", Rate::Demand, vec![k(4.0), k(0.0), phase], 1);
+    let (_, _, mut world, _) = start(drive_with_duty("step", vec![phasor, series], 1));
+    let out = render(&mut world, SEG * 4);
+    assert_eq!([1, 2, 3].map(|k| segment(&out, k)), [0.0, 97.0, 290.0]);
 }

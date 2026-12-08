@@ -75,7 +75,7 @@ impl DemandUnit for Dser {
                     return x;
                 }
             } else {
-                let x = ctx.demand(k);
+                let x = ctx.demand_first_sample(k);
                 self.index += 1;
                 self.repeat_count += 1;
                 self.need_reset_child = 1;
