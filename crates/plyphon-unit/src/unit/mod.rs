@@ -973,6 +973,18 @@ impl<'a> Inputs<'a> {
         }
     }
 
+    /// Read a block or the single sample of a scalar or control wire.
+    pub(crate) fn signal(&self, i: usize) -> &'a [f32] {
+        match &self.sources[i] {
+            InputSource::Audio(_) => self.audio(i),
+            InputSource::Control(w) | InputSource::Scalar(w) => {
+                core::slice::from_ref(&self.control_wires[*w as usize])
+            }
+            InputSource::Constant(value) => core::slice::from_ref(value),
+            InputSource::Demand(_) => &[0.0],
+        }
+    }
+
     /// The single value of a constant or control-rate input `i`.
     ///
     /// An audio-rate input collapses to its first sample (scsynth's `IN0`). A demand-rate input has
