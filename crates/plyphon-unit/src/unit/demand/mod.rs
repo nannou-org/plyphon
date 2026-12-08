@@ -321,14 +321,18 @@ impl<'a> DemandCtx<'a> {
     /// Demand the next value of input `k` (scsynth's `DEMANDINPUT_A`). A nested demand unit is pulled
     /// recursively; a constant or wire input just returns its current value.
     pub fn demand(&mut self, k: usize) -> f32 {
-        self.read_input(k, Op::Produce(self.sample))
+        self.read_input(k, Op::Produce(self.sample), 0)
+    }
+
+    fn demand_at_sample(&mut self, k: usize) -> f32 {
+        self.read_input(k, Op::Produce(self.sample), self.sample)
     }
 
     fn read_reset_input(&mut self, k: usize) -> f32 {
-        self.read_input(k, Op::Reset)
+        self.read_input(k, Op::Reset, 0)
     }
 
-    fn read_input(&mut self, k: usize, op: Op) -> f32 {
+    fn read_input(&mut self, k: usize, op: Op, sample: usize) -> f32 {
         match self.inputs[k] {
             // The recursive pull threads a fresh `DemandWorld` built from this ctx's own disjoint
             // fields (arena, buffers, node_msgs are separate borrows), so a nested source still reaches
@@ -353,7 +357,7 @@ impl<'a> DemandCtx<'a> {
             ),
             InputSource::Constant(v) => v,
             InputSource::Control(w) | InputSource::Scalar(w) => self.control_wires[w as usize],
-            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size + self.sample],
+            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size + sample],
         }
     }
 

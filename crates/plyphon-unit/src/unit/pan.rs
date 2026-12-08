@@ -149,12 +149,12 @@ impl UnitDef for Balance2Ctor {
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct XFade2 {
     gains: [f32; 2],
+    level: f32,
 }
 
 impl XFade2 {
-    fn gains(ctx: &ProcessCtx<'_>) -> [f32; 2] {
+    fn gains(ctx: &ProcessCtx<'_>, level: f32) -> [f32; 2] {
         let position = ctx.ins.control(2);
-        let level = level_or_default(ctx, 3);
         let index = ((1024.0 * position + 1024.0 + 0.5) as i32).clamp(0, 2048) as usize;
         let table = ctx.wavetables.sine();
         let step = (table.len() - 1) / 8192;
@@ -168,16 +168,25 @@ impl XFade2 {
 impl Unit for XFade2 {
     fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         if ctx.own.block_size == 1 {
-            self.gains = Self::gains(ctx);
+            self.level = level_or_default(ctx, 3);
+            self.gains = Self::gains(ctx, self.level);
         }
         self.process(ctx)
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         if ctx.own.block_size == 1 {
-            let [left, right] = self.gains;
+            let level = level_or_default(ctx, 3);
+            let [left, right] = if ctx.ins.rate(2) == plyphon_dsp::rate::Rate::Audio {
+                let gains = Self::gains(ctx, self.level);
+                self.level += level - self.level;
+                gains
+            } else {
+                let gains = self.gains;
+                self.gains = Self::gains(ctx, level);
+                gains
+            };
             *ctx.outs.control(0) = ctx.ins.control(0) * left + ctx.ins.control(1) * right;
-            self.gains = Self::gains(ctx);
         } else {
             let (amp_a, amp_b) = equal_power(ctx.ins.control(2), level_or_default(ctx, 3));
             let a = ctx.ins.audio(0);
@@ -198,7 +207,10 @@ impl UnitDef for XFade2Ctor {
         if ctx.input_rates.len() < 3 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(XFade2 { gains: [0.0; 2] }))
+        Ok(unit_spec(XFade2 {
+            gains: [0.0; 2],
+            level: 0.0,
+        }))
     }
 }
 

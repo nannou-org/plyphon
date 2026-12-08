@@ -20,9 +20,9 @@ impl DemandUnit for Dbufwr {
     }
 
     fn produce(&mut self, ctx: &mut DemandCtx<'_>) -> f32 {
-        let loop_input = ctx.demand(3);
+        let loop_input = ctx.demand_at_sample(3);
         let looping = loop_input as i32 != 0 || loop_input.is_nan();
-        let fbufnum = ctx.demand(0);
+        let fbufnum = ctx.demand_at_sample(0);
         if fbufnum.is_nan() {
             return fbufnum;
         }
@@ -33,11 +33,11 @@ impl DemandUnit for Dbufwr {
         };
         let limit = (buffer.num_frames() - usize::from(!looping)) as f64;
         let channels = buffer.num_channels();
-        let phase = ctx.demand(1);
+        let phase = ctx.demand_at_sample(1);
         if phase.is_nan() {
             return phase;
         }
-        let value = ctx.demand(2);
+        let value = ctx.demand_at_sample(2);
         if value.is_nan() {
             return value;
         }
