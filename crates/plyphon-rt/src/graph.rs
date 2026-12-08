@@ -284,6 +284,7 @@ impl Graph {
             mut pmaps,
             mut done_flags,
             mut local,
+            mut local_stamps,
             mut lbuf_meta,
             mut amaps,
             mut audio_control,
@@ -490,37 +491,56 @@ impl Graph {
                 // scsynth's `LocalBuf_Ctor`: on the first block a `LocalBuf` reads its shape from
                 // its live inputs and its storage is appended to the block, which moves the block,
                 // so every span is carved again from the grown block before the unit runs.
-                if construct && let Some((index, shape)) = v.local_buf {
-                    let (channels, frames) = shape(&Inputs::new(&v.inputs, &*audio, &*ctrl, bs));
-                    let grown = grow_local_bufs(
-                        block.pool,
-                        &mut self.block,
-                        &layout,
-                        &mut self.local_samples,
-                        channels,
-                        frames,
-                    );
-                    let Some(spans) = carve(block.pool, &self.block, &layout, self.local_samples)
-                    else {
-                        return block.node_ops.len();
+                if construct && let Some((owner, shape)) = v.local_buf {
+                    let ins = Inputs::new(&v.inputs, &*audio, &*ctrl, bs);
+                    let (channels, frames) = shape(&ins);
+                    let index = if def.local_audio_buses().is_some() {
+                        let index = ins.control(0);
+                        ((-1.0..2147483648.0).contains(&index))
+                            .then_some(index as usize)
+                            .filter(|&i| {
+                                i < lbuf_meta.len()
+                                    && lbuf_meta[i].live == 0
+                                    && (1.0..2147483648.0).contains(&channels)
+                                    && (1.0..2147483648.0).contains(&frames)
+                            })
+                    } else {
+                        Some(owner as usize)
                     };
-                    Spans {
-                        state_arena,
-                        demand_state,
-                        aux_arena,
-                        ctrl,
-                        pmaps,
-                        done_flags,
-                        local,
-                        lbuf_meta,
-                        amaps,
-                        audio_control,
-                        lbuf_samples,
-                    } = spans;
-                    // A failed allocation leaves the record without storage; the `LocalBuf` then
-                    // outputs `-1` and reports done.
-                    if let (Some(meta), Some(slot)) = (grown, lbuf_meta.get_mut(index as usize)) {
-                        *slot = meta;
+                    if let Some(index) = index {
+                        let grown = grow_local_bufs(
+                            block.pool,
+                            &mut self.block,
+                            &layout,
+                            &mut self.local_samples,
+                            channels,
+                            frames,
+                        );
+                        let Some(spans) =
+                            carve(block.pool, &self.block, &layout, self.local_samples)
+                        else {
+                            return block.node_ops.len();
+                        };
+                        Spans {
+                            state_arena,
+                            demand_state,
+                            aux_arena,
+                            ctrl,
+                            pmaps,
+                            done_flags,
+                            local,
+                            local_stamps,
+                            lbuf_meta,
+                            amaps,
+                            audio_control,
+                            lbuf_samples,
+                        } = spans;
+                        if let Some(mut meta) = grown {
+                            meta.live = owner + 1;
+                            lbuf_meta[index] = meta;
+                        } else {
+                            done_flags[i] = 1;
+                        }
                     }
                 }
                 let state = &mut state_arena[v.state_offset..v.state_offset + v.state_size];
@@ -643,7 +663,23 @@ impl Graph {
                         running_synths: block.running_synths,
                         done: DoneState::new(&*done_flags, &mut done_flag),
                         node_ops: NodeOpSink::new(&mut *block.node_ops, block.node_op_cap),
-                        local: LocalBus::new(&mut *local, bs),
+                        local: if let Some(channels) = def.local_audio_buses() {
+                            let (audio, control) = local.split_at_mut(channels * bs);
+                            let (audio_stamps, control_stamps) =
+                                local_stamps.split_at_mut(channels);
+                            let stamp = if construct {
+                                block.buf_counter
+                            } else {
+                                (block.buf_counter - 1) * num_ticks as u64 + tick as u64 + 1
+                            };
+                            if v.rate == Rate::Audio {
+                                LocalBus::stamped(audio, bs, audio_stamps, stamp)
+                            } else {
+                                LocalBus::stamped(control, 1, control_stamps, stamp)
+                            }
+                        } else {
+                            LocalBus::new(&mut *local, bs)
+                        },
                         // A local buffer's own sample rate is the graph's audio rate (scsynth's
                         // `FULLRATE`).
                         local_bufs: LocalBufs::new(
@@ -811,6 +847,7 @@ struct Spans<'p> {
     pmaps: &'p [u32],
     done_flags: &'p mut [u32],
     local: &'p mut [f32],
+    local_stamps: &'p mut [u64],
     lbuf_meta: &'p mut [LocalBufMeta],
     amaps: &'p [u32],
     audio_control: &'p mut [AudioControlState],
@@ -834,6 +871,7 @@ fn carve<'p>(
         pmaps,
         done_flags,
         local,
+        local_stamps,
         lbuf_meta,
         amaps,
         audio_control,
@@ -848,6 +886,7 @@ fn carve<'p>(
             layout.pmaps.range(),
             layout.done_flags.range(),
             layout.local.range(),
+            layout.local_stamps.range(),
             layout.local_buf_meta.range(),
             layout.amaps.range(),
             layout.audio_control.range(),
@@ -862,6 +901,7 @@ fn carve<'p>(
         pmaps: cast_slice(pmaps),
         done_flags: cast_slice_mut(done_flags),
         local: cast_slice_mut(local),
+        local_stamps: cast_slice_mut(local_stamps),
         lbuf_meta: cast_slice_mut(lbuf_meta),
         amaps: cast_slice(amaps),
         audio_control: cast_slice_mut(audio_control),

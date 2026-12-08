@@ -26,7 +26,7 @@ use hashbrown::HashMap;
 use rtrb::Producer;
 use thiserror::Error;
 
-use crate::synthdef::{SynthDef, SynthDefLibrary};
+use crate::synthdef::{SynthDef, SynthDefHeader, SynthDefLibrary};
 use plyphon_dsp::buffer::Buffer;
 use plyphon_dsp::rate::RateInfo;
 use plyphon_dsp::stream::{StreamConsumer, StreamProducer, cue, cue_recording};
@@ -127,7 +127,7 @@ pub struct Controller {
     /// size, oversample factor)` - scsynth's `Reblock(n)` / `Resample(n)`. The authored `SynthDef`
     /// carries no such field (it is constructed by literal in many places), so the setting rides
     /// alongside here and is threaded into `compile`.
-    graph_rate: HashMap<String, (Option<usize>, usize)>,
+    graph_headers: HashMap<String, SynthDefHeader>,
     /// Current compiled def per name (also the controller's retained `Arc` for it).
     compiled: HashMap<String, Arc<GraphDef>>,
     /// Stable name -> `def_id`, assigned on first compile and reused across recompiles.
@@ -166,7 +166,7 @@ impl Controller {
         Controller {
             registry: UnitRegistry::with_builtins(),
             defs: SynthDefLibrary::new(),
-            graph_rate: HashMap::new(),
+            graph_headers: HashMap::new(),
             compiled: HashMap::new(),
             def_ids: HashMap::new(),
             pool_slots: vec![0; options.max_synthdefs],
@@ -267,12 +267,19 @@ impl Controller {
     /// three `add_synthdef`/`add_synthdef_reblocked`/`add_synthdef_resampled` helpers delegate here.
     /// An ordinary def (`None`/`1`) stores no override, so the deferred compile uses the World rate.
     pub fn add_synthdef_rate(&mut self, def: SynthDef, reblock: Option<usize>, resample: usize) {
-        if reblock.is_none() && resample == 1 {
-            self.graph_rate.remove(&def.name);
-        } else {
-            self.graph_rate
-                .insert(def.name.clone(), (reblock, resample));
-        }
+        self.add_synthdef_header(
+            def,
+            SynthDefHeader {
+                reblock,
+                resample,
+                ..SynthDefHeader::default()
+            },
+        );
+    }
+
+    /// Add a definition with its graph-rate and local-resource declarations.
+    pub fn add_synthdef_header(&mut self, def: SynthDef, header: SynthDefHeader) {
+        self.graph_headers.insert(def.name.clone(), header);
         self.insert_def(def);
     }
 
@@ -324,7 +331,7 @@ impl Controller {
             self.free_def_ids.push(def_id);
         }
         self.defs.remove(name);
-        self.graph_rate.remove(name);
+        self.graph_headers.remove(name);
         self.reap_retired_defs();
         Ok(true)
     }
@@ -439,20 +446,23 @@ impl Controller {
             return Ok((self.def_ids[def_name], def.num_pool_slots()));
         }
         // Compile the authored def (the only place unit construction / allocation happens).
-        let (reblock, resample) = self.graph_rate.get(def_name).copied().unwrap_or((None, 1));
+        let header = self
+            .graph_headers
+            .get(def_name)
+            .copied()
+            .unwrap_or_default();
         let graphdef = {
             let authored = self
                 .defs
                 .get(def_name)
                 .ok_or_else(|| SynthNewError::UnknownDef(def_name.to_string()))?;
-            authored.compile(
+            authored.compile_with_header(
                 &self.registry,
                 &self.audio,
                 &self.control,
                 self.max_wire_bufs,
                 self.max_unit_outputs,
-                reblock,
-                resample,
+                header,
             )?
         };
         // Assign a stable def_id (reused if this name was compiled before, else a freed id).

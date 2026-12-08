@@ -232,6 +232,8 @@ pub struct BuildContext<'a> {
     /// declaration index (scsynth's running `parent->localBufNum`). The compile loop advances it per
     /// built unit that declares one; every other unit ignores it.
     pub local_bufs_so_far: usize,
+    /// Whether the SCgf header provides explicit local buffer indices and counts.
+    pub explicit_local_bufs: bool,
 }
 
 impl BuildContext<'_> {

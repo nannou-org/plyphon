@@ -35,6 +35,9 @@ fn needs_v3(def: &SynthDef) -> bool {
         || def.block_size_index != 0
         || def.resample_factor.to_bits() != 1.0f32.to_bits()
         || def.resample_index != 0
+        || def.local_buffers != 0
+        || def.local_audio_buses != 0
+        || def.local_control_buses != 0
 }
 
 fn encode_def(out: &mut Vec<u8>, def: &SynthDef, v3: bool) -> Result<(), Error> {
@@ -73,6 +76,9 @@ fn encode_def(out: &mut Vec<u8>, def: &SynthDef, v3: bool) -> Result<(), Error> 
         out.extend_from_slice(&def.block_size_index.to_be_bytes());
         out.extend_from_slice(&def.resample_factor.to_be_bytes());
         out.extend_from_slice(&def.resample_index.to_be_bytes());
+        out.extend_from_slice(&def.local_buffers.to_be_bytes());
+        out.extend_from_slice(&def.local_audio_buses.to_be_bytes());
+        out.extend_from_slice(&def.local_control_buses.to_be_bytes());
     }
     Ok(())
 }

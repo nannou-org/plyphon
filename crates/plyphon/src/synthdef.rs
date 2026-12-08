@@ -188,6 +188,27 @@ pub struct SynthDef {
     pub units: Vec<UnitSpec>,
 }
 
+/// Rate and local-resource fields carried alongside a parsed SynthDef.
+#[derive(Clone, Copy, Debug)]
+pub struct SynthDefHeader {
+    /// Fixed graph block size, if declared.
+    pub reblock: Option<usize>,
+    /// Graph sample rate as a multiple of the World rate.
+    pub resample: usize,
+    /// Declared local buffer, audio bus and control bus counts respectively.
+    pub local: Option<[usize; 3]>,
+}
+
+impl Default for SynthDefHeader {
+    fn default() -> Self {
+        Self {
+            reblock: None,
+            resample: 1,
+            local: None,
+        }
+    }
+}
+
 impl SynthDef {
     /// Resolve the index of the parameter named `name`, if any.
     pub fn param_index(&self, name: &str) -> Option<usize> {
@@ -212,6 +233,34 @@ impl SynthDef {
         reblock: Option<usize>,
         resample: usize,
     ) -> Result<GraphDef, BuildError> {
+        self.compile_with_header(
+            registry,
+            audio,
+            control,
+            max_wire_bufs,
+            max_unit_outputs,
+            SynthDefHeader {
+                reblock,
+                resample,
+                ..SynthDefHeader::default()
+            },
+        )
+    }
+
+    pub(crate) fn compile_with_header(
+        &self,
+        registry: &UnitRegistry,
+        audio: &RateInfo,
+        control: &RateInfo,
+        max_wire_bufs: usize,
+        max_unit_outputs: usize,
+        header: SynthDefHeader,
+    ) -> Result<GraphDef, BuildError> {
+        let SynthDefHeader {
+            reblock,
+            resample,
+            local,
+        } = header;
         // The graph's control block: the World block, or a smaller power-of-two reblock (scsynth's
         // `Reblock(n)`) that divides it. The graph's units run at this finer rate.
         let block_size = match reblock {
@@ -275,7 +324,7 @@ impl SynthDef {
         // is the `LocalIn`'s output count; a `LocalOut` of another width writes nothing at run time.
         let mut local_in_channels: Option<usize> = None;
         let mut has_local_out = false;
-        for spec in &self.units {
+        for spec in self.units.iter().filter(|_| local.is_none()) {
             match spec.name.as_str() {
                 "LocalIn" => {
                     if local_in_channels.is_some() {
@@ -477,6 +526,7 @@ impl SynthDef {
                 num_outputs: spec.num_outputs,
                 special_index: spec.special_index,
                 local_bufs_so_far: num_local_bufs,
+                explicit_local_bufs: local.is_some(),
             };
 
             if spec.rate == Rate::Demand {
@@ -559,17 +609,24 @@ impl SynthDef {
             .iter()
             .map(|b| (b.aux_bytes, b.aux_align))
             .collect();
+        let [num_local_bufs, local_audio_buses, local_control_buses] =
+            local.unwrap_or([num_local_bufs, num_local_channels, 0]);
+        let stamps = if local.is_some() {
+            local_audio_buses + local_control_buses
+        } else {
+            0
+        };
         let (layout, state_offsets, demand_offsets, aux_offsets) = build_layout(
             &state_slots,
             &demand_state_slots,
             &aux_slots,
             num_control_wires as usize,
             num_params,
-            num_local_channels,
+            local_audio_buses * block_size + local_control_buses,
+            stamps,
             num_local_bufs,
             num_audio_params,
             demand_built.len(),
-            block_size,
         );
         let mut state_image = vec![0u8; layout.state.len];
         for (b, &off) in calc_built.iter().zip(&state_offsets) {
@@ -683,6 +740,7 @@ impl SynthDef {
             param_wires.into_boxed_slice(),
             controls.into_iter().map(|(_, output)| output).collect(),
             num_local_bufs,
+            local.map(|_| local_audio_buses),
             num_pool_slots as usize,
             num_params,
             graph_audio,

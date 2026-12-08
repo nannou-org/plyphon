@@ -479,12 +479,61 @@ impl<'a> NodeOpSink<'a> {
 pub struct LocalBus<'a> {
     data: &'a mut [f32],
     block_size: usize,
+    stamps: Option<&'a mut [u64]>,
+    stamp: u64,
 }
 
 impl<'a> LocalBus<'a> {
     /// Wrap the block's local-bus span. Used by the synth process loop.
     pub fn new(data: &'a mut [f32], block_size: usize) -> Self {
-        LocalBus { data, block_size }
+        LocalBus {
+            data,
+            block_size,
+            stamps: None,
+            stamp: 0,
+        }
+    }
+
+    /// Wrap one rate of a graph's declared local bus.
+    pub fn stamped(
+        data: &'a mut [f32],
+        block_size: usize,
+        stamps: &'a mut [u64],
+        stamp: u64,
+    ) -> Self {
+        LocalBus {
+            data,
+            block_size,
+            stamps: Some(stamps),
+            stamp,
+        }
+    }
+
+    pub(crate) fn is_declared(&self) -> bool {
+        self.stamps.is_some()
+    }
+
+    pub(crate) fn is_recent(&self, channel: usize) -> bool {
+        self.stamps
+            .as_ref()
+            .is_none_or(|stamps| self.stamp - stamps[channel] <= 1)
+    }
+
+    pub(crate) fn write(&mut self, channel: usize, samples: &[f32]) {
+        let accumulate = self.stamps.as_mut().is_some_and(|stamps| {
+            let previous = core::mem::replace(&mut stamps[channel], self.stamp);
+            previous == self.stamp
+        });
+        if let Some(dst) = self.channel_mut(channel) {
+            let n = dst.len().min(samples.len());
+            if accumulate {
+                for (d, &s) in dst.iter_mut().zip(samples) {
+                    *d += s;
+                }
+            } else {
+                dst[..n].copy_from_slice(&samples[..n]);
+            }
+        }
     }
 
     /// Number of local channels (0 when the synth has no `LocalIn`/`LocalOut`).
@@ -546,6 +595,12 @@ impl<'a> LocalBufs<'a> {
             samples: &mut *self.samples,
             sample_rate: self.sample_rate,
         }
+    }
+
+    pub(crate) fn is_owned(&self, index: usize, owner: u32) -> bool {
+        self.meta
+            .get(index)
+            .is_some_and(|meta| meta.live == owner + 1)
     }
 
     /// Number of graph-local buffers.

@@ -91,8 +91,8 @@ fn scgf_folds_control_into_param_and_plays() {
     let bytes = sine_scgf();
     let defs = parse(&bytes).expect("load SCgf");
     assert_eq!(defs.len(), 1);
-    // `parse` yields `(def, reblock, resample)`; this ordinary v2 def has no overrides.
-    assert_eq!((defs[0].1, defs[0].2), (None, 1));
+    // `parse` yields `(def, header)`; this ordinary v2 def has no overrides.
+    assert_eq!((defs[0].1.reblock, defs[0].1.resample), (None, 1));
     let def = &defs[0].0;
 
     // The Control UGen folded into a `freq` parameter; only SinOsc and Out survive.
@@ -130,4 +130,55 @@ fn scgf_folds_control_into_param_and_plays() {
         goertzel(&b, 330.0) > 5.0 * goertzel(&b, 660.0),
         "expected 330 Hz"
     );
+}
+
+#[test]
+fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
+    let ugen = |name: &str, rate, inputs, outputs| Ugen {
+        name: name.into(),
+        rate,
+        special_index: 0,
+        inputs,
+        outputs,
+    };
+    let k = |index| Input::Constant { index };
+    let wire = |ugen| Input::Ugen { ugen, output: 0 };
+    let def = SynthDef {
+        name: "local".into(),
+        constants: vec![0.0, 1.0, 4.0, 0.75],
+        local_buffers: 2,
+        local_audio_buses: 1,
+        local_control_buses: 1,
+        ugens: vec![
+            ugen(
+                "LocalBuf",
+                Rate::Scalar,
+                vec![k(1), k(1), k(2)],
+                vec![Rate::Scalar],
+            ),
+            ugen("LocalIn", Rate::Control, vec![k(3)], vec![Rate::Control]),
+            ugen("K2A", Rate::Audio, vec![wire(1)], vec![Rate::Audio]),
+            ugen("Out", Rate::Audio, vec![k(0), wire(2)], vec![]),
+            ugen("LocalOut", Rate::Control, vec![wire(0)], vec![]),
+        ],
+        ..SynthDef::default()
+    };
+    let bytes = encode(&SynthDefFile {
+        version: 3,
+        defs: vec![def],
+    })
+    .unwrap();
+    let (def, header) = parse(&bytes).unwrap().pop().unwrap();
+    let (mut ctl, _, mut world) = engine(Options {
+        output_channels: 1,
+        max_buffers: 32,
+        block_size: 64,
+        ..Options::default()
+    });
+    ctl.add_synthdef_header(def, header);
+    render(&mut world, 64);
+    ctl.synth_new("local", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let output = render(&mut world, 192);
+    assert_eq!([output[0], output[64], output[128]], [0.75, 0.75, 33.0]);
 }

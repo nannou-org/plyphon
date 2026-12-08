@@ -123,9 +123,8 @@ pub fn local_in<'a>(local: &'a LocalBus<'_>, ch: usize) -> &'a [f32] {
 /// Overwrite local feedback-bus channel `ch` with `src` for this block, for `LocalOut`. Out of range
 /// is a no-op; a shorter `src` leaves the channel's tail untouched.
 pub fn local_out(local: &mut LocalBus<'_>, ch: usize, src: &[f32]) {
-    if let Some(dst) = local.channel_mut(ch) {
-        let n = dst.len().min(src.len());
-        dst[..n].copy_from_slice(&src[..n]);
+    if ch < local.num_channels() {
+        local.write(ch, src);
     }
 }
 
@@ -158,6 +157,15 @@ pub fn num_control_buses(buses: &Buses) -> usize {
 /// The number of buffer slots (the table capacity), for `NumBuffers`.
 pub fn num_buffers(buffers: &BufferTable) -> usize {
     buffers.capacity()
+}
+
+/// Resolve an index with the slot-zero fallback used by scsynth's buffer macros.
+pub(crate) fn snd_buf_index(buffers: &BufferTable, local: &LocalBufs<'_>, index: usize) -> usize {
+    if index >= buffers.capacity() + local.len() {
+        0
+    } else {
+        index
+    }
 }
 
 /// The (flat, in-memory) buffer at `index`, if one is installed, for `PlayBuf`.

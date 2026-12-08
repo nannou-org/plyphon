@@ -398,12 +398,7 @@ impl<'a> DemandCtx<'a> {
     fn buffer_number(&self, value: f32) -> usize {
         // The native signed cast clamps overflow to buffer zero on x86-64.
         // Rust's unsigned cast reaches the same fallback when the index exceeds capacity.
-        let number = value.max(0.0) as usize;
-        if number >= self.buffers.capacity() + self.local_bufs.len() {
-            0
-        } else {
-            number
-        }
+        crate::unit::io::snd_buf_index(self.buffers, &self.local_bufs, value.max(0.0) as usize)
     }
 
     /// The flat buffer at `index`, if one is installed - for a demand-rate reader (`Dbufrd`).

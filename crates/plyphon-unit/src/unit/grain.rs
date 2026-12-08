@@ -836,7 +836,10 @@ impl GrainBufG {
         let n = (block - off).min(self.counter.max(0) as usize);
         let chan = self.chan as usize;
         let (ch1, mut ch2) = pan_channels(outs, chan, num_out);
-        let snd = buffer_at(buffers, local, self.bufnum.max(0) as usize).map(|b| b.data());
+        let index = crate::unit::io::snd_buf_index(buffers, local, self.bufnum.max(0) as usize);
+        let snd = buffer_at(buffers, local, index)
+            .filter(|b| b.num_channels() == 1)
+            .map(|b| b.data());
         for j in off..off + n {
             let sample = snd.map_or(0.0, |b| read_buffer(b, self.phase, self.interp));
             let amp = window_amp(
@@ -904,7 +907,12 @@ impl GrainBuf {
         let interp = sample_channel(ins, Self::INTERP, off) as i32;
         let pan = sample_channel(ins, Self::PAN, off);
         let win_type = ins.control(Self::ENVBUF);
-        let (buf_frames, buf_sr) = buffer_info(buffers, local, bufnum, sample_rate);
+        let index = crate::unit::io::snd_buf_index(buffers, local, bufnum.max(0) as usize);
+        let Some(buffer) = buffer_at(buffers, local, index).filter(|b| b.num_channels() == 1)
+        else {
+            return;
+        };
+        let (buf_frames, buf_sr) = (buffer.num_frames(), buffer.sample_rate());
         let (b1, y1, y2, win_pos, win_inc) = init_window(win_type, counter, win);
         let (chan, pan1, pan2) = grain_pan(pan, num_out);
         let mut grain = GrainBufG {

@@ -177,6 +177,8 @@ pub struct BlockLayout {
     /// `LocalIn` reads the value the `LocalOut` wrote last block (a one-block feedback delay). Empty
     /// when the def has no `LocalIn`/`LocalOut`.
     pub local: Span,
+    /// Last-write stamp of each declared audio and control local bus channel.
+    pub local_stamps: Span,
     /// One [`LocalBufMeta`] per graph-local buffer (`LocalBuf`), indexed by declaration order.
     /// Empty when the def has no `LocalBuf`.
     pub local_buf_meta: Span,
@@ -233,6 +235,7 @@ pub struct GraphDef {
     /// for every parameter regardless of rate).
     param_wires: Box<[u32]>,
     control_outputs: Box<[ControlOutput]>,
+    local_audio_buses: Option<usize>,
     /// Number of graph-local buffers (`LocalBuf`) the def declares.
     num_local_bufs: usize,
     /// Number of units that allocate from the engine's pool at synth start (the length of each
@@ -267,6 +270,7 @@ impl GraphDef {
         param_wires: Box<[u32]>,
         control_outputs: Box<[ControlOutput]>,
         num_local_bufs: usize,
+        local_audio_buses: Option<usize>,
         num_pool_slots: usize,
         num_params: usize,
         audio: RateInfo,
@@ -284,6 +288,7 @@ impl GraphDef {
             param_wires,
             control_outputs,
             num_local_bufs,
+            local_audio_buses,
             num_pool_slots,
             num_params,
             audio,
@@ -336,6 +341,11 @@ impl GraphDef {
     /// The outputs of the def's control UGens.
     pub fn control_outputs(&self) -> &[ControlOutput] {
         &self.control_outputs
+    }
+
+    /// Audio bus width when the SCgf header declares the local buses.
+    pub fn local_audio_buses(&self) -> Option<usize> {
+        self.local_audio_buses
     }
 
     /// Number of graph-local buffers (`LocalBuf`) the def declares.
@@ -396,11 +406,11 @@ pub fn build_layout(
     aux_slots: &[(usize, usize)],
     num_control_wires: usize,
     num_params: usize,
-    num_local_channels: usize,
+    local_samples: usize,
+    local_channels: usize,
     num_local_bufs: usize,
     num_audio_params: usize,
     num_demand_units: usize,
-    block_size: usize,
 ) -> (BlockLayout, Vec<usize>, Vec<usize>, Vec<usize>) {
     let pack = |slots: &[(usize, usize)]| -> (Vec<usize>, usize) {
         let mut offsets = Vec::with_capacity(slots.len());
@@ -449,11 +459,15 @@ pub fn build_layout(
     // 4-byte-aligned after the done flags.
     let local = Span {
         off: done_flags.off + done_flags.len,
-        len: num_local_channels * block_size * 4,
+        len: local_samples * 4,
+    };
+    let local_stamps = Span {
+        off: align_up(local.off + local.len, 8),
+        len: local_channels * 8,
     };
     // One `LocalBufMeta` per graph-local buffer (`LocalBuf`), `u32`-aligned after the local bus.
     let local_buf_meta = Span {
-        off: local.off + local.len,
+        off: local_stamps.off + local_stamps.len,
         len: num_local_bufs * core::mem::size_of::<LocalBufMeta>(),
     };
     // One `u32` audio-bus map per parameter (`/n_mapa`), `u32`-aligned after the local buffers.
@@ -481,6 +495,7 @@ pub fn build_layout(
             pmaps,
             done_flags,
             local,
+            local_stamps,
             local_buf_meta,
             amaps,
             audio_control,
@@ -501,7 +516,7 @@ mod tests {
     /// and the per-unit aux offsets. Everything but `aux_slots` is held fixed.
     fn layout(aux_slots: &[(usize, usize)]) -> (super::BlockLayout, alloc::vec::Vec<usize>) {
         let (l, _state, _demand, aux) =
-            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 64);
+            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 0);
         (l, aux)
     }
 

@@ -21,14 +21,11 @@ pub fn parse(data: &[u8]) -> Result<SynthDefFile, Error> {
         if version >= 3 {
             // Version 3 prefixes each def with an int32 byte size (including the 4-byte size field
             // itself); the reader advances by it, tolerating any trailing bytes the def may carry.
-            let start = reader.pos;
-            let size = reader.i32()?;
-            let def = parse_def(&mut reader, version)?;
-            let end = start
-                .checked_add(usize::try_from(size).map_err(|_| Error::Truncated)?)
+            let size = reader
+                .count(version)?
+                .checked_sub(4)
                 .ok_or(Error::Truncated)?;
-            reader.seek(end)?;
-            defs.push(def);
+            defs.push(parse_def(&mut Reader::new(reader.take(size)?), version)?);
         } else {
             defs.push(parse_def(&mut reader, version)?);
         }
@@ -93,6 +90,12 @@ fn parse_def(reader: &mut Reader<'_>, version: i32) -> Result<SynthDef, Error> {
         (0, 0, 1.0, 0)
     };
 
+    let (local_buffers, local_audio_buses, local_control_buses) = if version >= 3 {
+        (reader.i32()?, reader.i32()?, reader.i32()?)
+    } else {
+        (0, 0, 0)
+    };
+
     Ok(SynthDef {
         name,
         constants,
@@ -104,6 +107,9 @@ fn parse_def(reader: &mut Reader<'_>, version: i32) -> Result<SynthDef, Error> {
         block_size_index,
         resample_factor,
         resample_index,
+        local_buffers,
+        local_audio_buses,
+        local_control_buses,
     })
 }
 
@@ -160,16 +166,6 @@ impl<'a> Reader<'a> {
         let slice = self.data.get(self.pos..end).ok_or(Error::Truncated)?;
         self.pos = end;
         Ok(slice)
-    }
-
-    /// Advance the cursor to `pos` (used to skip to a v3 def's declared end). Errors if `pos` is
-    /// before the current cursor - which means the def overran its declared size - or past the buffer.
-    fn seek(&mut self, pos: usize) -> Result<(), Error> {
-        if pos < self.pos || pos > self.data.len() {
-            return Err(Error::Truncated);
-        }
-        self.pos = pos;
-        Ok(())
     }
 
     fn u8(&mut self) -> Result<u8, Error> {

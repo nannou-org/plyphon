@@ -1,19 +1,13 @@
 //! `LocalIn` / `LocalOut` - a synth's private feedback bus, plyphon's port of scsynth's local
 //! buffers.
 //!
-//! `LocalOut.ar(signals)` writes the synth's private bus; `LocalIn.ar(numChannels)` reads it. The bus
-//! lives in the per-instance pool block and persists across blocks, so a `LocalIn` reads what
-//! `LocalOut` wrote on the *previous* block - a one-block feedback delay. The one-block delay falls
-//! out of calc order: `LocalIn` (a source, ordered before `LocalOut`) reads the bus before
-//! `LocalOut` overwrites it. The channel count is fixed by the single `LocalIn` (its output count);
-//! a `LocalOut` of any other width, or with no `LocalIn`, writes nothing, as scsynth's
-//! `LocalOut_next_a` returns when `numChannels != localIn->mNumOutputs`.
+//! Declared local buses keep separate audio and control channels and a last-write tick.
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{self, BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
+use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
 
 /// `LocalIn.ar(numChannels)`: reads the synth's private feedback bus - the value `LocalOut` wrote on
 /// the previous block. The output count fixes the bus width for the whole synth.
@@ -25,13 +19,28 @@ pub struct LocalIn {
 
 impl Unit for LocalIn {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        for ch in 0..self.num_channels as usize {
+        let channels = self.num_channels as usize;
+        for ch in 0..channels {
             let dst = ctx.outs.audio(ch);
-            let src = unit::local_in(&ctx.local, ch);
-            if src.len() == dst.len() {
-                dst.copy_from_slice(src);
+            if ctx.local.is_declared() {
+                if channels > ctx.local.num_channels() {
+                    dst.fill(0.0);
+                } else if ctx.local.is_recent(ch) {
+                    dst.copy_from_slice(&ctx.local.channel(ch)[..dst.len()]);
+                } else {
+                    dst.fill(if ch < ctx.ins.len() {
+                        ctx.ins.control(ch)
+                    } else {
+                        0.0
+                    });
+                }
             } else {
-                dst.fill(0.0);
+                let src = ctx.local.channel(ch);
+                if src.len() == dst.len() {
+                    dst.copy_from_slice(src);
+                } else {
+                    dst.fill(0.0);
+                }
             }
         }
         DoneAction::Nothing
@@ -65,12 +74,18 @@ impl Unit for LocalOut {
     }
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        if self.num_channels as usize != ctx.local.num_channels() {
+        let channels = self.num_channels as usize;
+        let capacity = ctx.local.num_channels();
+        if channels > capacity || !ctx.local.is_declared() && channels != capacity {
             return DoneAction::Nothing;
         }
-        for ch in 0..self.num_channels as usize {
-            let src = ctx.ins.audio(ch);
-            unit::local_out(&mut ctx.local, ch, src);
+        for ch in 0..channels {
+            let src = if ctx.local.is_declared() {
+                ctx.ins.signal(ch)
+            } else {
+                ctx.ins.audio(ch)
+            };
+            ctx.local.write(ch, src);
         }
         DoneAction::Nothing
     }
