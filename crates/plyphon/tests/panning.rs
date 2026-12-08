@@ -214,3 +214,13 @@ fn rotate2_rotates_the_field() {
     close(q[0], 0.0);
     close(q[1], -1.0);
 }
+
+#[test]
+fn xfade2_kr_reads_control_rate_inputs() {
+    let [zero, b, one] = [0.0, 0.25, 1.0].map(InputRef::Constant);
+    let u = |unit| InputRef::Unit { unit, output: 0 };
+    let line = UnitSpec::new("Line", Rate::Control, vec![zero, zero, one, zero], 1);
+    let fade = UnitSpec::new("XFade2", Rate::Control, vec![u(0), b, one, one], 1);
+    let k2a = UnitSpec::new("K2A", Rate::Audio, vec![u(1)], 1);
+    assert_eq!(steady(vec![line, fade, k2a, out1(2)], 1), [0.25]);
+}

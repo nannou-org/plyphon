@@ -148,16 +148,43 @@ impl UnitDef for Balance2Ctor {
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct XFade2 {
-    _pad: u32,
+    gains: [f32; 2],
+}
+
+impl XFade2 {
+    fn gains(ctx: &ProcessCtx<'_>) -> [f32; 2] {
+        let position = ctx.ins.control(2);
+        let level = level_or_default(ctx, 3);
+        let index = ((1024.0 * position + 1024.0 + 0.5) as i32).clamp(0, 2048) as usize;
+        let table = ctx.wavetables.sine();
+        let step = (table.len() - 1) / 8192;
+        [
+            level * table[(2048 - index) * step],
+            level * table[index * step],
+        ]
+    }
 }
 
 impl Unit for XFade2 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        if ctx.own.block_size == 1 {
+            self.gains = Self::gains(ctx);
+        }
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let (amp_a, amp_b) = equal_power(ctx.ins.control(2), level_or_default(ctx, 3));
-        let a = ctx.ins.audio(0);
-        let b = ctx.ins.audio(1);
-        for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(a).zip(b) {
-            *o = x * amp_a + y * amp_b;
+        if ctx.own.block_size == 1 {
+            let [left, right] = self.gains;
+            *ctx.outs.control(0) = ctx.ins.control(0) * left + ctx.ins.control(1) * right;
+            self.gains = Self::gains(ctx);
+        } else {
+            let (amp_a, amp_b) = equal_power(ctx.ins.control(2), level_or_default(ctx, 3));
+            let a = ctx.ins.audio(0);
+            let b = ctx.ins.audio(1);
+            for ((o, &x), &y) in ctx.outs.audio(0).iter_mut().zip(a).zip(b) {
+                *o = x * amp_a + y * amp_b;
+            }
         }
         DoneAction::Nothing
     }
@@ -171,7 +198,7 @@ impl UnitDef for XFade2Ctor {
         if ctx.input_rates.len() < 3 {
             return Err(BuildError::WrongInputCount);
         }
-        Ok(unit_spec(XFade2 { _pad: 0 }))
+        Ok(unit_spec(XFade2 { gains: [0.0; 2] }))
     }
 }
 

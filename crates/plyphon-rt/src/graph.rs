@@ -529,6 +529,13 @@ impl Graph {
                 let mut slot = v.pool_slot.and_then(|s| aux_slots.get_mut(s as usize));
                 // This unit's done flag, carried in from last block; written back after `process` so
                 // done-ness persists. A watcher reads earlier units' flags (already written this block).
+                for input in &v.inputs {
+                    if let plyphon_unit::unit::InputSource::Demand(index) = *input {
+                        let index = index as usize;
+                        done_flags[def.units().len() + index] =
+                            u32::from(def.demand_units()[index].is_done(demand_state));
+                    }
+                }
                 let mut done_flag = done_flags[i];
                 let ins = Inputs::new(&v.inputs, &*audio, &*ctrl, bs);
                 let ins = if construct { ins.with_len(1) } else { ins };

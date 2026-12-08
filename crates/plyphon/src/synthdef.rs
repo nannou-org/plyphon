@@ -453,7 +453,17 @@ impl SynthDef {
                 .inputs
                 .iter()
                 .map(|input| match *input {
-                    InputRef::Unit { unit, .. } => calc_index.get(unit as usize).copied().flatten(),
+                    InputRef::Unit { unit, .. } => calc_index
+                        .get(unit as usize)
+                        .copied()
+                        .flatten()
+                        .or_else(|| {
+                            demand_index
+                                .get(unit as usize)
+                                .copied()
+                                .flatten()
+                                .map(|i| next_calc + i)
+                        }),
                     _ => None,
                 })
                 .collect();
@@ -541,6 +551,7 @@ impl SynthDef {
         let demand_state_slots: Vec<(usize, usize)> = demand_built
             .iter()
             .map(|b| (b.size, b.align))
+            .chain(core::iter::repeat_n((8, 4), demand_built.len()))
             .chain(demand_built.iter().map(|b| (b.aux_bytes, b.aux_align)))
             .collect();
         // Per-calc-unit auxiliary memory (delay lines), in calc order - parallel to `state_slots`.
@@ -557,6 +568,7 @@ impl SynthDef {
             num_local_channels,
             num_local_bufs,
             num_audio_params,
+            demand_built.len(),
             block_size,
         );
         let mut state_image = vec![0u8; layout.state.len];
@@ -620,20 +632,26 @@ impl SynthDef {
 
         let (demand_state_offsets, demand_aux_offsets) =
             demand_offsets.split_at(demand_built.len());
+        let (demand_output_offsets, demand_aux_offsets) =
+            demand_aux_offsets.split_at(demand_built.len());
         let demand_units: Vec<DemandVtbl> = demand_built
             .into_iter()
             .zip(demand_inputs)
             .zip(demand_state_offsets.iter().zip(demand_aux_offsets))
-            .map(|((b, inputs), (&state_offset, &aux_offset))| DemandVtbl {
-                produce: b.produce,
-                reset: b.reset,
-                init: b.init,
-                inputs,
-                state_offset,
-                state_size: b.size,
-                aux_offset,
-                aux_size: b.aux_bytes,
-            })
+            .zip(demand_output_offsets)
+            .map(
+                |(((b, inputs), (&state_offset, &aux_offset)), &output_offset)| DemandVtbl {
+                    produce: b.produce,
+                    reset: b.reset,
+                    init: b.init,
+                    inputs,
+                    state_offset,
+                    state_size: b.size,
+                    output_offset,
+                    aux_offset,
+                    aux_size: b.aux_bytes,
+                },
+            )
             .collect();
 
         // scsynth constructs a synth's units in SynthDef order, calc and demand units interleaved.

@@ -49,7 +49,7 @@ impl Unit for RLPF {
         }
         let (a0, b1, b2) = (self.a0, self.b1, self.b2);
         let (mut y1, mut y2) = (self.y1, self.y2);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let y0 = a0 * x as f64 + b1 * y1 + b2 * y2;
             *o = (y0 + 2.0 * y1 + y2) as f32;
             y2 = y1;

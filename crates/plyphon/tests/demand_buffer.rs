@@ -209,9 +209,9 @@ fn dbufwr_writes_a_sequence_then_reads_back_through_play_buf() {
         "Dbufwr",
         Rate::Demand,
         vec![
-            InputRef::Unit { unit: 0, output: 0 }, // input
             InputRef::Constant(0.0),               // bufnum
             InputRef::Unit { unit: 1, output: 0 }, // phase
+            InputRef::Unit { unit: 0, output: 0 }, // input
             InputRef::Constant(0.0),               // loop
         ],
         1,
@@ -299,4 +299,24 @@ fn dpoll_posts_each_demanded_value_to_the_host() {
             "expected a Dpoll post of {e}; got {posted:?}"
         );
     }
+}
+
+#[test]
+fn demand_inputs_read_an_audio_input_at_the_consumer_sample() {
+    let k = InputRef::Constant;
+    let phasor = UnitSpec::new(
+        "Phasor",
+        Rate::Audio,
+        [0.0, 1.0, 0.0, 1e6, 0.0].map(k).to_vec(),
+        1,
+    );
+    let phase = InputRef::Unit { unit: 0, output: 0 };
+    let dbufrd = UnitSpec::new("Dbufrd", Rate::Demand, vec![k(0.0), phase, k(1.0)], 1);
+    let (mut controller, _nrt, mut world, _) =
+        start(drive_with_duty("at", vec![phasor, dbufrd], 1));
+    let frames = (0..512).map(|i| i as f32).collect();
+    let buffer = Buffer::from_interleaved(frames, 1, SR);
+    controller.buffer_set(0, Box::new(buffer)).unwrap();
+    let out = render(&mut world, SEG * 4);
+    assert_eq!([1, 2, 3].map(|k| segment(&out, k)), [97.0, 193.0, 289.0]);
 }
