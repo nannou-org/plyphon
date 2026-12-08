@@ -143,9 +143,8 @@ fn start(def: SynthDef) -> (plyphon::Controller, Nrt, World, i32) {
 
 #[test]
 fn dbufrd_reads_a_prefilled_buffer_and_loops() {
-    // Buffer [10, 20, 30, 40]; Dbufrd(buf, phase: Dseries(inf, 0, 1), loop: 1) reads 10, 20, 30, 40,
-    // then wraps to 10, 20. Proves the demand-rate read reach plus sc_loop wrapping.
-    let phase = dseries(f32::INFINITY, 0.0, 1.0);
+    // The first phase rounds up to the buffer's end when wrapped, so Dbufrd reads zero.
+    let phase = dseries(f32::INFINITY, -1e-20, 1.0);
     let dbufrd = UnitSpec::new(
         "Dbufrd",
         Rate::Demand,
@@ -179,12 +178,11 @@ fn dbufrd_reads_a_prefilled_buffer_and_loops() {
         .unwrap();
 
     let out = render(&mut world, SEG * 6);
-    for (k, e) in [10.0f32, 20.0, 30.0, 40.0, 10.0, 20.0]
+    for (k, e) in [0.0f32, 20.0, 30.0, 40.0, 10.0, 20.0]
         .into_iter()
         .enumerate()
     {
-        let g = segment(&out, k);
-        assert!(approx(g, e), "segment {k}: expected {e}, got {g}");
+        assert_eq!(segment(&out, k), e, "segment {k}");
     }
 }
 

@@ -42,8 +42,10 @@ impl DemandUnit for Dbufrd {
         }
         // A non-finite wrapped phase has no native frame index. Rust maps NaN to frame zero.
         let index = frame as usize * channels;
-        ctx.buffer(bufnum)
-            .map_or(0.0, |buffer| buffer.data()[index])
+        // When the phase wraps to the end, scsynth reads past the buffer and plyphon reads 0.
+        ctx.buffer(bufnum).map_or(0.0, |buffer| {
+            buffer.data().get(index).copied().unwrap_or(0.0)
+        })
     }
 }
 
