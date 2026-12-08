@@ -68,6 +68,9 @@ pub enum BuildError {
     /// each (its channel count is taken from the single `LocalIn`).
     #[error("a def may have at most one LocalIn and one LocalOut")]
     MultipleLocalBuses,
+    /// A declared local count is negative or its mandatory storage exceeds addressable memory.
+    #[error("invalid SynthDef local buffer or bus counts")]
+    InvalidLocalCounts,
     /// An emitting unit (`SendReply`) was given a non-constant label length or character. The OSC path
     /// is encoded as constant float inputs (scsynth's scheme), so it must be known at compile time.
     #[error("an emitting unit's label must be encoded as compile-time constant inputs")]

@@ -77,7 +77,7 @@ pub fn encode_node_msg(msg: NodeMsg) -> Option<OscPacket> {
             }
             Some(message(path, args))
         }
-        NodeMsgKind::Poll => None,
+        NodeMsgKind::Poll | NodeMsgKind::LocalInWidth { .. } => None,
     }
 }
 

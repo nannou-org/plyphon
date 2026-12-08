@@ -319,6 +319,13 @@ pub enum NodeMsgKind {
     /// `Poll`/`Dpoll`: post `label: value` to the host's console (no OSC form). `reply_id` carries the
     /// optional trigger id (scsynth's `trigid`); the polled value is `values[0]`.
     Poll,
+    /// A `LocalIn` constructor could not use its declared local bus (no OSC form).
+    LocalInWidth {
+        /// Whether the local bus is audio-rate.
+        audio: bool,
+        /// Requested width when the bus is too narrow, or `None` when the bus is absent.
+        channels: Option<u32>,
+    },
 }
 
 /// A message a unit emits from the audio thread for the host - `SendReply`'s analogue of [`Trigger`],

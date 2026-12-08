@@ -172,12 +172,10 @@ pub struct BlockLayout {
     /// done-watching units (`Done`/`FreeSelfWhenDone`/`PauseSelfWhenDone`). One slot per calc unit,
     /// indexed by calc-unit position in [`GraphDef::units`].
     pub done_flags: Span,
-    /// Per-synth local feedback bus (`f32`, channel-major: `num_local_channels * block_size`) -
-    /// scsynth's `LocalIn`/`LocalOut` private buffer. Persists across blocks (never cleared), so a
-    /// `LocalIn` reads the value the `LocalOut` wrote last block (a one-block feedback delay). Empty
-    /// when the def has no `LocalIn`/`LocalOut`.
+    /// Local feedback samples (`f32`): declared control channels, or channel-major audio for a
+    /// Rust-authored graph without declarations.
     pub local: Span,
-    /// Last-write stamp of each declared audio and control local bus channel.
+    /// Mandatory last-write stamps for declared audio channels, followed by control channels.
     pub local_stamps: Span,
     /// One [`LocalBufMeta`] per graph-local buffer (`LocalBuf`), indexed by declaration order.
     /// Empty when the def has no `LocalBuf`.
@@ -407,7 +405,7 @@ pub fn build_layout(
     num_control_wires: usize,
     num_params: usize,
     local_samples: usize,
-    local_channels: usize,
+    num_local_stamps: usize,
     num_local_bufs: usize,
     num_audio_params: usize,
     num_demand_units: usize,
@@ -463,7 +461,7 @@ pub fn build_layout(
     };
     let local_stamps = Span {
         off: align_up(local.off + local.len, 8),
-        len: local_channels * 8,
+        len: num_local_stamps * size_of::<u64>(),
     };
     // One `LocalBufMeta` per graph-local buffer (`LocalBuf`), `u32`-aligned after the local bus.
     let local_buf_meta = Span {

@@ -37,14 +37,11 @@ pub fn parse(data: &[u8]) -> Result<Vec<(SynthDef, SynthDefHeader)>, ReadError> 
             let header = SynthDefHeader {
                 reblock: reblock_of(def),
                 resample: resample_of(def),
-                local: Some(
-                    [
-                        def.local_buffers,
-                        def.local_audio_buses,
-                        def.local_control_buses,
-                    ]
-                    .map(|n| n.max(0) as usize),
-                ),
+                local: Some([
+                    def.local_buffers,
+                    def.local_audio_buses,
+                    def.local_control_buses,
+                ]),
             };
             Ok((convert(def)?, header))
         })

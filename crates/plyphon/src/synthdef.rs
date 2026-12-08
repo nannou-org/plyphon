@@ -19,7 +19,7 @@ use plyphon_dsp::math;
 use plyphon_dsp::rate::{Rate, RateInfo};
 use plyphon_unit::error::BuildError;
 use plyphon_unit::graphdef::{
-    ConstructorUnit, ControlOutput, GraphDef, OutputWire, UnitVtbl, build_layout,
+    ConstructorUnit, ControlOutput, GraphDef, LocalBufMeta, OutputWire, UnitVtbl, build_layout,
 };
 use plyphon_unit::unit::demand::{BuiltDemandUnit, DemandVtbl, MAX_DEMAND_DEPTH, MAX_DEMAND_STATE};
 use plyphon_unit::unit::registry::{BuildContext, UnitRegistry};
@@ -196,7 +196,7 @@ pub struct SynthDefHeader {
     /// Graph sample rate as a multiple of the World rate.
     pub resample: usize,
     /// Declared local buffer, audio bus and control bus counts respectively.
-    pub local: Option<[usize; 3]>,
+    pub local: Option<[i32; 3]>,
 }
 
 impl Default for SynthDefHeader {
@@ -609,13 +609,26 @@ impl SynthDef {
             .iter()
             .map(|b| (b.aux_bytes, b.aux_align))
             .collect();
-        let [num_local_bufs, local_audio_buses, local_control_buses] =
-            local.unwrap_or([num_local_bufs, num_local_channels, 0]);
-        let local_samples = if local.is_some() {
-            local_control_buses
-        } else {
-            local_audio_buses * block_size
-        };
+        let (num_local_bufs, local_stamps, local_samples) =
+            if let Some([buffers, audio, control]) = local {
+                // Reject negative counts before native unsigned allocation arithmetic could wrap.
+                if buffers < 0 || audio < 0 || control < 0 {
+                    return Err(BuildError::InvalidLocalCounts);
+                }
+                let local_bytes = buffers as u64 * size_of::<LocalBufMeta>() as u64
+                    + (audio as u64 + control as u64) * size_of::<u64>() as u64
+                    + control as u64 * size_of::<f32>() as u64;
+                if local_bytes > isize::MAX as u64 {
+                    return Err(BuildError::InvalidLocalCounts);
+                }
+                (
+                    buffers as usize,
+                    audio as usize + control as usize,
+                    control as usize,
+                )
+            } else {
+                (num_local_bufs, 0, num_local_channels * block_size)
+            };
         let (layout, state_offsets, demand_offsets, aux_offsets) = build_layout(
             &state_slots,
             &demand_state_slots,
@@ -623,7 +636,7 @@ impl SynthDef {
             num_control_wires as usize,
             num_params,
             local_samples,
-            local_control_buses,
+            local_stamps,
             num_local_bufs,
             num_audio_params,
             demand_built.len(),
@@ -740,7 +753,7 @@ impl SynthDef {
             param_wires.into_boxed_slice(),
             controls.into_iter().map(|(_, output)| output).collect(),
             num_local_bufs,
-            local.map(|_| local_audio_buses),
+            local.map(|[_, audio, _]| audio as usize),
             num_pool_slots as usize,
             num_params,
             graph_audio,

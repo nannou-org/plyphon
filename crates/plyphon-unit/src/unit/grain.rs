@@ -912,6 +912,7 @@ impl GrainBuf {
         let index = crate::unit::io::snd_buf_index(buffers, local, bufnum.max(0) as usize);
         let Some(buffer) = buffer_at(buffers, local, index).filter(|b| b.num_channels() == 1)
         else {
+            // Discard deterministically. scsynth's cleanup reads the slot's unset or stale counter.
             return;
         };
         let (buf_frames, buf_sr) = (buffer.num_frames(), buffer.sample_rate());

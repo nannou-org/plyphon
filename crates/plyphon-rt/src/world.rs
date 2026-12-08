@@ -1111,7 +1111,7 @@ impl World {
         let local_audio = def
             .local_audio_buses()
             .filter(|&n| n != 0)
-            .and_then(|n| n.checked_mul(def.block_size() * size_of::<f32>() + size_of::<u64>()))
+            .and_then(|n| n.checked_mul(def.block_size() * size_of::<f32>()))
             .and_then(|bytes| self.pool.alloc(bytes));
         if let Some(region) = &local_audio {
             self.pool.slice_mut(region).fill(0);

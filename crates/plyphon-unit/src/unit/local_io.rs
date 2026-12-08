@@ -7,7 +7,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
+use crate::unit::{
+    BuiltUnit, DoneAction, MAX_LABEL, MAX_VALUES, NodeMsg, NodeMsgKind, ProcessCtx, Unit, unit_spec,
+};
 
 /// `LocalIn.ar(numChannels)`: reads the synth's private feedback bus - the value `LocalOut` wrote on
 /// the previous block. The output count fixes the bus width for the whole synth.
@@ -18,6 +20,25 @@ pub struct LocalIn {
 }
 
 impl Unit for LocalIn {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        let available = ctx.local.num_channels();
+        if ctx.local.is_declared() && self.num_channels as usize > available {
+            ctx.node_msgs.push(NodeMsg {
+                node: ctx.node_id,
+                reply_id: -1,
+                kind: NodeMsgKind::LocalInWidth {
+                    audio: core::ptr::eq(ctx.own, ctx.audio),
+                    channels: (available != 0).then_some(self.num_channels),
+                },
+                label: [0; MAX_LABEL],
+                label_len: 0,
+                values: [0.0; MAX_VALUES],
+                num_values: 0,
+            });
+        }
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let channels = self.num_channels as usize;
         for ch in 0..channels {
@@ -28,11 +49,7 @@ impl Unit for LocalIn {
                 } else if ctx.local.is_recent(ch) {
                     dst.copy_from_slice(&ctx.local.channel(ch)[..dst.len()]);
                 } else {
-                    dst.fill(if ch < ctx.ins.len() {
-                        ctx.ins.control(ch)
-                    } else {
-                        0.0
-                    });
+                    dst.fill(ctx.ins.control(ch));
                 }
             } else {
                 let src = ctx.local.channel(ch);
@@ -52,6 +69,12 @@ pub struct LocalInCtor;
 
 impl UnitDef for LocalInCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
+        // Enforce the constructor assertions even when built without debug assertions.
+        if ctx.explicit_local_bufs
+            && (ctx.num_outputs == 0 || ctx.input_rates.len() != ctx.num_outputs)
+        {
+            return Err(BuildError::WrongInputCount);
+        }
         Ok(unit_spec(LocalIn {
             num_channels: ctx.num_outputs as u32,
         }))

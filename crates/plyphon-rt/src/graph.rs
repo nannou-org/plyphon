@@ -684,23 +684,17 @@ impl Graph {
                             } else {
                                 (block.buf_counter - 1) * num_ticks as u64 + tick as u64 + 1
                             };
+                            let (audio_stamps, control_stamps) =
+                                local_stamps.split_at_mut(channels);
                             if v.rate == Rate::Audio {
-                                if audio_bus.is_empty() {
-                                    LocalBus::stamped(&mut [], bs, &mut [], stamp)
+                                let samples = if audio_bus.is_empty() {
+                                    &mut []
                                 } else {
-                                    let (stamps, samples) =
-                                        audio_bus.split_at_mut(channels * size_of::<u64>());
-                                    LocalBus::stamped(
-                                        cast_slice_mut(
-                                            &mut samples[..channels * bs * size_of::<f32>()],
-                                        ),
-                                        bs,
-                                        cast_slice_mut(stamps),
-                                        stamp,
-                                    )
-                                }
+                                    cast_slice_mut(audio_bus)
+                                };
+                                LocalBus::stamped(samples, bs, audio_stamps, stamp)
                             } else {
-                                LocalBus::stamped(&mut *local, 1, &mut *local_stamps, stamp)
+                                LocalBus::stamped(&mut *local, 1, control_stamps, stamp)
                             }
                         } else {
                             LocalBus::new(&mut *local, bs)
