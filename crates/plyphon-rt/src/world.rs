@@ -1106,8 +1106,20 @@ impl World {
         }
         audio_control_bytes.fill(0);
 
+        // Graph_Ctor allocates the declared audio bus separately. A failed allocation
+        // disables audio feedback while the graph and its control feedback still run.
+        let local_audio = def
+            .local_audio_buses()
+            .filter(|&n| n != 0)
+            .and_then(|n| n.checked_mul(def.block_size() * size_of::<f32>() + size_of::<u64>()))
+            .and_then(|bytes| self.pool.alloc(bytes));
+        if let Some(region) = &local_audio {
+            self.pool.slice_mut(region).fill(0);
+        }
+
         Ok(Graph::new(
             region,
+            local_audio,
             aux,
             Arc::clone(def),
             def_id,
@@ -1231,7 +1243,10 @@ impl World {
     /// Release an ended (or never-linked) graph on the audio thread: its block back to the graph
     /// pool, its unit allocations back to the unit pool, and its allocation table to the NRT side.
     fn release_graph(&mut self, graph: Graph) {
-        let (block, aux) = graph.into_parts();
+        let (block, local_audio, aux) = graph.into_parts();
+        if let Some(audio) = local_audio {
+            self.pool.dealloc(audio);
+        }
         self.pool.dealloc(block);
         self.retire_aux(aux);
     }

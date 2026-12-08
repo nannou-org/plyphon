@@ -194,6 +194,7 @@ pub struct Graph {
     /// The one graph-pool allocation: `[ state arena | control wires | param maps | ... ]`, grown
     /// on the first block by the storage of each `LocalBuf`.
     block: Region,
+    local_audio: Option<Region>,
     /// Samples of local-buffer storage appended to `block` so far (the length of its `local_bufs`
     /// span, in `f32`s).
     local_samples: u32,
@@ -226,6 +227,7 @@ impl Graph {
     /// block (0 unless scheduled mid-block).
     pub(crate) fn new(
         block: Region,
+        local_audio: Option<Region>,
         aux: AuxSlots,
         def: Arc<GraphDef>,
         def_id: u32,
@@ -234,6 +236,7 @@ impl Graph {
     ) -> Self {
         Graph {
             block,
+            local_audio,
             local_samples: 0,
             aux,
             def,
@@ -247,8 +250,8 @@ impl Graph {
 
     /// Consume the graph, returning its graph-pool block and its unit-pool allocations so the World
     /// can release both on the audio thread.
-    pub(crate) fn into_parts(self) -> (Region, AuxSlots) {
-        (self.block, self.aux)
+    pub(crate) fn into_parts(self) -> (Region, Option<Region>, AuxSlots) {
+        (self.block, self.local_audio, self.aux)
     }
 
     /// Compute one control block for the synth with client id `node_id` (surfaced to side-effecting
@@ -285,11 +288,18 @@ impl Graph {
             mut done_flags,
             mut local,
             mut local_stamps,
+            mut audio_bus,
             mut lbuf_meta,
             mut amaps,
             mut audio_control,
             mut lbuf_samples,
-        }) = carve(block.pool, &self.block, &layout, self.local_samples)
+        }) = carve(
+            block.pool,
+            &self.block,
+            self.local_audio.as_ref(),
+            &layout,
+            self.local_samples,
+        )
         else {
             // Unreachable: the layout's spans are contiguous and disjoint by construction.
             return block.node_ops.len();
@@ -516,9 +526,13 @@ impl Graph {
                             channels,
                             frames,
                         );
-                        let Some(spans) =
-                            carve(block.pool, &self.block, &layout, self.local_samples)
-                        else {
+                        let Some(spans) = carve(
+                            block.pool,
+                            &self.block,
+                            self.local_audio.as_ref(),
+                            &layout,
+                            self.local_samples,
+                        ) else {
                             return block.node_ops.len();
                         };
                         Spans {
@@ -530,6 +544,7 @@ impl Graph {
                             done_flags,
                             local,
                             local_stamps,
+                            audio_bus,
                             lbuf_meta,
                             amaps,
                             audio_control,
@@ -664,18 +679,28 @@ impl Graph {
                         done: DoneState::new(&*done_flags, &mut done_flag),
                         node_ops: NodeOpSink::new(&mut *block.node_ops, block.node_op_cap),
                         local: if let Some(channels) = def.local_audio_buses() {
-                            let (audio, control) = local.split_at_mut(channels * bs);
-                            let (audio_stamps, control_stamps) =
-                                local_stamps.split_at_mut(channels);
                             let stamp = if construct {
                                 block.buf_counter
                             } else {
                                 (block.buf_counter - 1) * num_ticks as u64 + tick as u64 + 1
                             };
                             if v.rate == Rate::Audio {
-                                LocalBus::stamped(audio, bs, audio_stamps, stamp)
+                                if audio_bus.is_empty() {
+                                    LocalBus::stamped(&mut [], bs, &mut [], stamp)
+                                } else {
+                                    let (stamps, samples) =
+                                        audio_bus.split_at_mut(channels * size_of::<u64>());
+                                    LocalBus::stamped(
+                                        cast_slice_mut(
+                                            &mut samples[..channels * bs * size_of::<f32>()],
+                                        ),
+                                        bs,
+                                        cast_slice_mut(stamps),
+                                        stamp,
+                                    )
+                                }
                             } else {
-                                LocalBus::stamped(control, 1, control_stamps, stamp)
+                                LocalBus::stamped(&mut *local, 1, &mut *local_stamps, stamp)
                             }
                         } else {
                             LocalBus::new(&mut *local, bs)
@@ -848,6 +873,7 @@ struct Spans<'p> {
     done_flags: &'p mut [u32],
     local: &'p mut [f32],
     local_stamps: &'p mut [u64],
+    audio_bus: &'p mut [u8],
     lbuf_meta: &'p mut [LocalBufMeta],
     amaps: &'p [u32],
     audio_control: &'p mut [AudioControlState],
@@ -859,10 +885,17 @@ struct Spans<'p> {
 fn carve<'p>(
     pool: &'p mut Pool,
     block: &Region,
+    audio_region: Option<&Region>,
     layout: &BlockLayout,
     local_samples: u32,
 ) -> Option<Spans<'p>> {
     let local_bufs = layout.local_bufs.off..layout.local_bufs.off + local_samples as usize * 4;
+    let (block_bytes, audio_bus) = if let Some(audio_region) = audio_region {
+        let [block, audio] = pool.slices_mut([block, audio_region])?;
+        (block, audio)
+    } else {
+        (pool.slice_mut(block), &mut [][..])
+    };
     let [
         state_arena,
         demand_state,
@@ -876,8 +909,7 @@ fn carve<'p>(
         amaps,
         audio_control,
         lbuf_samples,
-    ] = pool
-        .slice_mut(block)
+    ] = block_bytes
         .get_disjoint_mut([
             layout.state.range(),
             layout.demand_state.range(),
@@ -902,6 +934,7 @@ fn carve<'p>(
         done_flags: cast_slice_mut(done_flags),
         local: cast_slice_mut(local),
         local_stamps: cast_slice_mut(local_stamps),
+        audio_bus,
         lbuf_meta: cast_slice_mut(lbuf_meta),
         amaps: cast_slice(amaps),
         audio_control: cast_slice_mut(audio_control),

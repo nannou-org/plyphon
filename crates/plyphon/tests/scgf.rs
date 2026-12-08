@@ -145,7 +145,7 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
     let wire = |ugen| Input::Ugen { ugen, output: 0 };
     let def = SynthDef {
         name: "local".into(),
-        constants: vec![0.0, 1.0, 4.0, 0.75],
+        constants: vec![0.0, 1.0, 4.0, 0.75, 0.25],
         local_buffers: 2,
         local_audio_buses: 1,
         local_control_buses: 1,
@@ -160,25 +160,35 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
             ugen("K2A", Rate::Audio, vec![wire(1)], vec![Rate::Audio]),
             ugen("Out", Rate::Audio, vec![k(0), wire(2)], vec![]),
             ugen("LocalOut", Rate::Control, vec![wire(0)], vec![]),
+            ugen("LocalIn", Rate::Audio, vec![k(3)], vec![Rate::Audio]),
+            ugen("Out", Rate::Audio, vec![k(1), wire(5)], vec![]),
+            ugen("DC", Rate::Audio, vec![k(4)], vec![Rate::Audio]),
+            ugen("LocalOut", Rate::Audio, vec![wire(7)], vec![]),
         ],
         ..SynthDef::default()
     };
-    let bytes = encode(&SynthDefFile {
-        version: 3,
-        defs: vec![def],
-    })
-    .unwrap();
-    let (def, header) = parse(&bytes).unwrap().pop().unwrap();
-    let (mut ctl, _, mut world) = engine(Options {
-        output_channels: 1,
-        max_buffers: 32,
-        block_size: 64,
-        ..Options::default()
-    });
-    ctl.add_synthdef_header(def, header);
-    render(&mut world, 64);
-    ctl.synth_new("local", ROOT_GROUP_ID, AddAction::Tail)
+    for (width, expected) in [(1, [0.75, 0.25, 0.25]), (i32::MAX, [0.0; 3])] {
+        let mut def = def.clone();
+        def.local_audio_buses = width;
+        let bytes = encode(&SynthDefFile {
+            version: 3,
+            defs: vec![def],
+        })
         .unwrap();
-    let output = render(&mut world, 192);
-    assert_eq!([output[0], output[64], output[128]], [0.75, 0.75, 33.0]);
+        let (def, header) = parse(&bytes).unwrap().pop().unwrap();
+        let (mut ctl, _, mut world) = engine(Options {
+            output_channels: 2,
+            max_buffers: 32,
+            block_size: 64,
+            ..Options::default()
+        });
+        ctl.add_synthdef_header(def, header);
+        world.fill(&mut [0.0; 128], 2);
+        ctl.synth_new("local", ROOT_GROUP_ID, AddAction::Tail)
+            .unwrap();
+        let mut output = [0.0; 384];
+        world.fill(&mut output, 2);
+        assert_eq!([output[0], output[128], output[256]], [0.75, 0.75, 33.0]);
+        assert_eq!([output[1], output[129], output[257]], expected);
+    }
 }

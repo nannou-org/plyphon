@@ -837,11 +837,13 @@ impl GrainBufG {
         let chan = self.chan as usize;
         let (ch1, mut ch2) = pan_channels(outs, chan, num_out);
         let index = crate::unit::io::snd_buf_index(buffers, local, self.bufnum.max(0) as usize);
-        let snd = buffer_at(buffers, local, index)
-            .filter(|b| b.num_channels() == 1)
-            .map(|b| b.data());
+        let Some(buffer) = buffer_at(buffers, local, index).filter(|b| b.num_channels() == 1)
+        else {
+            self.counter -= n as i32;
+            return self.counter <= 0;
+        };
         for j in off..off + n {
-            let sample = snd.map_or(0.0, |b| read_buffer(b, self.phase, self.interp));
+            let sample = read_buffer(buffer.data(), self.phase, self.interp);
             let amp = window_amp(
                 self.win_type,
                 self.b1,

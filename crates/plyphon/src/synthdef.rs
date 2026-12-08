@@ -611,10 +611,10 @@ impl SynthDef {
             .collect();
         let [num_local_bufs, local_audio_buses, local_control_buses] =
             local.unwrap_or([num_local_bufs, num_local_channels, 0]);
-        let stamps = if local.is_some() {
-            local_audio_buses + local_control_buses
+        let local_samples = if local.is_some() {
+            local_control_buses
         } else {
-            0
+            local_audio_buses * block_size
         };
         let (layout, state_offsets, demand_offsets, aux_offsets) = build_layout(
             &state_slots,
@@ -622,8 +622,8 @@ impl SynthDef {
             &aux_slots,
             num_control_wires as usize,
             num_params,
-            local_audio_buses * block_size + local_control_buses,
-            stamps,
+            local_samples,
+            local_control_buses,
             num_local_bufs,
             num_audio_params,
             demand_built.len(),
