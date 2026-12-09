@@ -505,12 +505,11 @@ impl Graph {
                     let ins = Inputs::new(&v.inputs, &*audio, &*ctrl, bs);
                     let (channels, frames) = shape(&ins);
                     let index = if def.local_audio_buses().is_some() {
-                        let index = ins.control(0);
-                        ((-1.0..2147483648.0).contains(&index))
+                        let index = math::cvtt(f64::from(ins.control(0)));
+                        (index >= 0 && (index as usize) < lbuf_meta.len())
                             .then_some(index as usize)
                             .filter(|&i| {
-                                i < lbuf_meta.len()
-                                    && lbuf_meta[i].live == 0
+                                lbuf_meta[i].live == 0
                                     && (1.0..2147483648.0).contains(&channels)
                                     && (1.0..2147483648.0).contains(&frames)
                             })

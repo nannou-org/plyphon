@@ -148,7 +148,7 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
     let wire = |ugen| Input::Ugen { ugen, output: 0 };
     let def = SynthDef {
         name: "local".into(),
-        constants: vec![0.0, 1.0, 4.0, 0.75, 0.25],
+        constants: vec![0.0, 1.0, 4.0, 0.75, 0.25, 1.0],
         local_buffers: 2,
         local_audio_buses: 1,
         local_control_buses: 1,
@@ -156,7 +156,7 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
             ugen(
                 "LocalBuf",
                 Rate::Scalar,
-                vec![k(1), k(1), k(2)],
+                vec![k(5), k(1), k(2)],
                 vec![Rate::Scalar],
             ),
             ugen("LocalIn", Rate::Control, vec![k(3)], vec![Rate::Control]),
@@ -170,15 +170,18 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
         ],
         ..SynthDef::default()
     };
-    for (start_block, width, control, audio) in [
-        (0, 1, [0.0, 0.0, 33.0], [0.0, 0.25, 0.25]),
-        (1, 1, [0.75, 0.75, 33.0], [0.75, 0.25, 0.25]),
-        (1, 32_768, [0.75, 0.75, 33.0], [0.0; 3]),
+    for (start_block, width, index, control, audio) in [
+        (0, 1, 1.0, [0.0, 0.0, 33.0], [0.0, 0.25, 0.25]),
+        (1, 1, 1.0, [0.75, 0.75, 33.0], [0.75, 0.25, 0.25]),
+        (1, 1, -1.0, [0.75, 0.75, -1.0], [0.75, 0.25, 0.25]),
+        (1, 1, -0.5, [0.75, 0.75, 32.0], [0.75, 0.25, 0.25]),
+        (1, 32_768, 1.0, [0.75, 0.75, 33.0], [0.0; 3]),
         // Stamps alone need nearly 16 GiB. The native allocator can wrap its bin remainder.
-        (1, i32::MAX, [0.0; 3], [0.0; 3]),
+        (1, i32::MAX, 1.0, [0.0; 3], [0.0; 3]),
     ] {
         let mut def = def.clone();
         def.local_audio_buses = width;
+        def.constants[5] = index;
         let bytes = encode(&SynthDefFile {
             version: 3,
             defs: vec![def],

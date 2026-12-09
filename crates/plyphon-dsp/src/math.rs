@@ -143,6 +143,16 @@ pub fn trunc<F: Real>(x: F) -> F {
     x.trunc()
 }
 
+/// Truncate like an x86-64 C cast to `int32`, returning `i32::MIN` for NaN or overflow.
+/// Widening an `f32` first preserves the result of `cvttss2si`.
+pub fn cvtt(x: f64) -> i32 {
+    if x > -2_147_483_649.0 && x < 2_147_483_648.0 {
+        x as i32
+    } else {
+        i32::MIN
+    }
+}
+
 /// Round `x` to the nearest integer, rounding half away from zero.
 pub fn round<F: Real>(x: F) -> F {
     x.round()
