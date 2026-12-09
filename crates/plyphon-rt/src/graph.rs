@@ -369,6 +369,11 @@ impl Graph {
                             if construct {
                                 state.previous = value;
                             }
+                            let first_map = [pmaps[output.first], amaps[output.first]];
+                            if first_map != state.first_map {
+                                state.used = 0;
+                                state.first_map = first_map;
+                            }
                             if audio_bus != u32::MAX {
                                 let bus = audio_bus as usize;
                                 if tick == 0 {

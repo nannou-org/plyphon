@@ -37,6 +37,8 @@ pub struct ControlOutput {
     pub trigger: bool,
     /// LagControl's coefficient, where applicable.
     pub lag: Option<f32>,
+    /// Parameter index of the first output of this AudioControl.
+    pub first: usize,
 }
 
 /// AudioControl state, indexed by audio parameter wire.
@@ -49,6 +51,8 @@ pub struct AudioControlState {
     pub age: u32,
     /// Whether this output already read the bus in its writer's block.
     pub used: u32,
+    /// Bus maps of the first output at the previous calc.
+    pub first_map: [u32; 2],
 }
 
 /// One unit's compiled record: its calc/seed vtable, resolved wiring, and state slot in the arena -
