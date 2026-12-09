@@ -876,6 +876,8 @@ pub enum InputSource {
     Constant(f32),
     /// A control-rate wire (index into the synth's control wires).
     Control(u32),
+    /// A constructor-only wire (index into the synth's control wires).
+    Scalar(u32),
     /// An audio-rate wire (index into the synth's audio wires).
     Audio(u32),
     /// A demand-rate unit (index into the synth's demand plan). Such an input has no wire: a consumer
@@ -888,7 +890,7 @@ impl InputSource {
     /// The calculation rate this source presents to a consuming unit.
     pub fn rate(self) -> Rate {
         match self {
-            InputSource::Constant(_) => Rate::Scalar,
+            InputSource::Constant(_) | InputSource::Scalar(_) => Rate::Scalar,
             InputSource::Control(_) => Rate::Control,
             InputSource::Audio(_) => Rate::Audio,
             InputSource::Demand(_) => Rate::Demand,
@@ -978,7 +980,7 @@ impl<'a> Inputs<'a> {
     pub fn control(&self, i: usize) -> f32 {
         match self.sources[i] {
             InputSource::Constant(v) => v,
-            InputSource::Control(w) => self.control_wires[w as usize],
+            InputSource::Control(w) | InputSource::Scalar(w) => self.control_wires[w as usize],
             InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size],
             InputSource::Demand(_) => 0.0,
         }
