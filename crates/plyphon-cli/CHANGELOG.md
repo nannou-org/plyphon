@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/nannou-org/plyphon/compare/plyphon-cli-v0.1.3...plyphon-cli-v0.1.4) - 2026-12-09
+
+### Other
+
+- Reserve local bus stamps in the synth allocation
+- Use SCgf v3 local buffer and bus declarations
+- Port PreparePartConv from scsynth
+
 ## [0.1.3](https://github.com/nannou-org/plyphon/compare/plyphon-cli-v0.1.2...plyphon-cli-v0.1.3) - 2026-09-26
 
 ### Other

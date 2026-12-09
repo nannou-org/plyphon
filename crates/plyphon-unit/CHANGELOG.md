@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/nannou-org/plyphon/compare/plyphon-unit-v0.2.0...plyphon-unit-v0.3.0) - 2026-12-09
+
+### Other
+
+- Cast LocalBuf's index as LocalBuf_Ctor does
+- Start local bus stamps at -1 as Graph_Ctor does
+- Reserve local bus stamps in the synth allocation
+- Keep control feedback when audio local allocation fails
+- Use SCgf v3 local buffer and bus declarations
+- Read Dbufrd past its buffer as zero instead of panicking
+- Read demand wires at trigger offsets and canonicalize NaNs
+- Keep sample-zero reads in demand sources without offsets
+- Read demand buffers in frame order at the trigger sample
+- Read the control sample in HPZ1
+- Clear AudioControl feedback marks when output zero remaps
+- Read control UGens through their bus maps
+- Port PreparePartConv from scsynth
+- Never fire Impulse on a NaN phase, as scsynth's Impulse_testWrapPhase does
+- Port the LF oscillators exactly from scsynth
+- Match x86-64 scsynth's IEnvGen int casts
+- Port IEnvGen exactly from scsynth
+- Match x86-64 scsynth's EnvGen ramp lanes and int casts
+- Port EnvGen exactly from scsynth
+- Match scsynth node notifications and tree dumps
+- Run done actions on group neighbours at once, trace groups and drop the node-op cap, as scsynth does
+- Run done actions through scsynth's node calc functions
+
 ## [0.2.0](https://github.com/nannou-org/plyphon/compare/plyphon-unit-v0.1.1...plyphon-unit-v0.2.0) - 2026-09-26
 
 ### Added

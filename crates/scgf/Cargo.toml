@@ -1,6 +1,6 @@
 [package]
 name = "scgf"
-version = "0.1.0"
+version = "0.2.0"
 description = "Parser and encoder for SuperCollider's binary SynthDef (SCgf) format."
 authors.workspace = true
 edition.workspace = true
