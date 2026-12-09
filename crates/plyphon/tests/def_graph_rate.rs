@@ -70,8 +70,8 @@ fn opts() -> Options {
 /// Parse `blob`, add each def with its parsed graph-rate, start `sine`, and render.
 fn run_parsed(blob: &[u8]) -> Vec<f32> {
     let (mut c, _nrt, mut world) = engine(opts());
-    for (def, reblock, resample) in parse(blob).expect("parse") {
-        c.add_synthdef_rate(def, reblock, resample);
+    for (def, header) in parse(blob).expect("parse") {
+        c.add_synthdef_header(def, header);
     }
     c.synth_new("sine", ROOT_GROUP_ID, AddAction::Tail).unwrap();
     render(&mut world, 4096)
@@ -82,7 +82,7 @@ fn v3_reblock_field_is_parsed_and_honoured() {
     let reblocked = sine_scgf(16, 1.0);
     // parse pulls Reblock(16) off the v3 tail as `(Some(16), 1)`.
     let parsed = parse(&reblocked).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (Some(16), 1));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (Some(16), 1));
 
     // Running the parsed reblocked def is byte-identical to the same def with no reblock - the setting
     // is honoured end to end and (for this linear chain) transparent.
@@ -104,7 +104,7 @@ fn v3_reblock_field_is_parsed_and_honoured() {
 fn v3_resample_field_is_parsed_and_runs() {
     let resampled = sine_scgf(0, 2.0);
     let parsed = parse(&resampled).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (None, 2));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (None, 2));
     let out = run_parsed(&resampled);
     assert!(
         out.iter().all(|s| s.is_finite()) && out.iter().any(|s| s.abs() > 0.1),
@@ -119,7 +119,7 @@ fn control_driven_reblock_falls_back_to_none() {
     // and runs *without* reblock.
     let blob = sine_scgf(-1, 1.0);
     let parsed = parse(&blob).expect("parse");
-    assert_eq!((parsed[0].1, parsed[0].2), (None, 1));
+    assert_eq!((parsed[0].1.reblock, parsed[0].1.resample), (None, 1));
     let out = run_parsed(&blob);
     assert!(
         out.iter().any(|s| s.abs() > 0.1),

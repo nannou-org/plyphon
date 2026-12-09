@@ -13,7 +13,7 @@ use hashbrown::{HashMap, HashSet};
 
 use thiserror::Error;
 
-use crate::synthdef::{InputRef, Param, SynthDef, UnitSpec};
+use crate::synthdef::{InputRef, Param, SynthDef, SynthDefHeader, UnitSpec};
 use plyphon_dsp::math;
 use plyphon_dsp::rate::Rate;
 
@@ -28,15 +28,23 @@ pub enum ReadError {
     BadInputRef,
 }
 
-/// Parse SCgf bytes into plyphon [`SynthDef`]s (a file may contain several), each with its
-/// `(reblock, resample)` graph-rate overrides (scsynth's `Reblock`/`Resample`, version-3 fields).
-/// The authored `SynthDef` has no rate field, so the overrides ride alongside, for the caller to
-/// hand to [`Controller::add_synthdef_rate`](crate::Controller::add_synthdef_rate).
-pub fn parse(data: &[u8]) -> Result<Vec<(SynthDef, Option<usize>, usize)>, ReadError> {
-    let file = scgf::parse(data)?;
-    file.defs
+/// Parse SCgf bytes and their versioned graph headers.
+pub fn parse(data: &[u8]) -> Result<Vec<(SynthDef, SynthDefHeader)>, ReadError> {
+    scgf::parse(data)?
+        .defs
         .iter()
-        .map(|def| Ok((convert(def)?, reblock_of(def), resample_of(def))))
+        .map(|def| {
+            let header = SynthDefHeader {
+                reblock: reblock_of(def),
+                resample: resample_of(def),
+                local: Some([
+                    def.local_buffers,
+                    def.local_audio_buses,
+                    def.local_control_buses,
+                ]),
+            };
+            Ok((convert(def)?, header))
+        })
         .collect()
 }
 

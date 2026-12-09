@@ -271,6 +271,20 @@ fn service(server: &mut Server) {
         match msg.kind {
             // `Poll`/`Dpoll` posts to the console; the server owns I/O, so it prints rather than emit.
             NodeMsgKind::Poll => post_poll(&msg),
+            NodeMsgKind::LocalInWidth {
+                channels: Some(n), ..
+            } => {
+                println!("ERROR: LocalIn: channel count ({n}) out of range.");
+            }
+            NodeMsgKind::LocalInWidth {
+                audio,
+                channels: None,
+            } => {
+                let rate = if audio { "audio" } else { "control" };
+                println!(
+                    "ERROR: LocalIn: Synth without local {rate} buses. This SynthDef has probably been created  with an older SuperCollider version. Please recreate it with a recent version."
+                );
+            }
             _ => server.dispatcher.notify_node_msg(msg),
         }
     }

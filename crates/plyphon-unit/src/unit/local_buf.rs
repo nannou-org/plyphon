@@ -36,22 +36,31 @@ use crate::unit::{self, BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec, unit
 pub struct LocalBuf {
     /// This buffer's declaration index within the def (assigned at compile, in unit order).
     index: u32,
+    explicit_index: u32,
+    number: f32,
 }
 
 impl Unit for LocalBuf {
-    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        // The number every consumer resolves back through the buffer io fns: table capacity + index
-        // (scsynth's `bufnum + world->mNumSndBufs`). Read from the live table so the def stays
-        // engine-agnostic (the capacity is an engine option, unknown at compile).
-        let index = self.index as usize;
-        *ctx.outs.control(0) = if ctx.local_bufs.is_live(index) {
-            (unit::num_buffers(ctx.buffers) + index) as f32
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        if self.explicit_index != 0 {
+            let index = if ctx.ins.len() >= 3 {
+                Some(ctx.ins.control(0) as usize)
+            } else {
+                None
+            };
+            if let Some(index) = index.filter(|&index| ctx.local_bufs.is_owned(index, self.index)) {
+                self.number = (unit::num_buffers(ctx.buffers) + index) as f32;
+            }
+        } else if ctx.local_bufs.is_live(self.index as usize) {
+            self.number = (unit::num_buffers(ctx.buffers) + self.index as usize) as f32;
         } else {
-            // The pool could not hold the storage: no buffer (scsynth's `fbufnum = -1`), and the
-            // unit reports done as scsynth's `ClearUnitIfMemFailed` marks it.
             ctx.done.mark_done();
-            -1.0
-        };
+        }
+        self.process(ctx)
+    }
+
+    fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        ctx.outs.audio(0).fill(self.number);
         DoneAction::Nothing
     }
 }
@@ -62,16 +71,26 @@ pub struct LocalBufCtor;
 
 impl UnitDef for LocalBufCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        if ctx.input_rates.len() < 2 {
-            return Err(BuildError::WrongInputCount);
+        let state = LocalBuf {
+            index: ctx.local_bufs_so_far as u32,
+            explicit_index: u32::from(ctx.explicit_local_bufs),
+            number: -1.0,
+        };
+        if ctx.explicit_local_bufs {
+            if ctx.input_rates.len() < 3 {
+                Ok(unit_spec(state))
+            } else {
+                Ok(unit_spec_local_buf(state, |ins| {
+                    (ins.control(1), ins.control(2))
+                }))
+            }
+        } else if ctx.input_rates.len() < 2 {
+            Err(BuildError::WrongInputCount)
+        } else {
+            Ok(unit_spec_local_buf(state, |ins| {
+                (ins.control(0), ins.control(1))
+            }))
         }
-        // scsynth reads both at ctor: `IN0(0)` channels, `IN0(1)` frames.
-        Ok(unit_spec_local_buf(
-            LocalBuf {
-                index: ctx.local_bufs_so_far as u32,
-            },
-            |ins| (ins.control(0), ins.control(1)),
-        ))
     }
 }
 
@@ -124,7 +143,11 @@ pub struct ClearBuf {
 impl Unit for ClearBuf {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         // Clamp negative buffer numbers to 0, as scsynth's `CTOR_GET_BUF` does.
-        let bufnum = ctx.ins.control(0).max(0.0) as usize;
+        let bufnum = unit::io::snd_buf_index(
+            ctx.buffers,
+            &ctx.local_bufs,
+            ctx.ins.control(0).max(0.0) as usize,
+        );
         if self.done == 0 {
             self.done = 1;
             if let Some(mut buffer) = unit::buffer_at_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)
@@ -174,7 +197,11 @@ impl Unit for SetBuf {
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let ins = ctx.ins; // `Copy`; borrows the wires, not `ctx`, so we can also take the buffer.
         // Clamp negative buffer numbers to 0, as scsynth's `CTOR_GET_BUF` does.
-        let bufnum = ins.control(Self::BUFNUM).max(0.0) as usize;
+        let bufnum = unit::io::snd_buf_index(
+            ctx.buffers,
+            &ctx.local_bufs,
+            ins.control(Self::BUFNUM).max(0.0) as usize,
+        );
         if self.done == 0 {
             self.done = 1;
             if let Some(mut buffer) = unit::buffer_at_mut(ctx.buffers, &mut ctx.local_bufs, bufnum)

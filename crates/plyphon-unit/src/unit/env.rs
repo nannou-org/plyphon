@@ -18,7 +18,7 @@ use crate::unit::{
 };
 use bytemuck::{Pod, Zeroable};
 use core::f64::consts::PI;
-use plyphon_dsp::math;
+use plyphon_dsp::math::{self, cvtt};
 use plyphon_dsp::rate::Rate;
 
 /// scsynth's `ENVGEN_NOT_STARTED` stage.
@@ -552,16 +552,6 @@ fn set_exp_vec(out: &mut [f32], start: f32, curve: f32) {
     for chunk in out.as_chunks_mut::<4>().0 {
         *chunk = lanes;
         lanes = lanes.map(|l| l * step);
-    }
-}
-
-/// A C `(int)` cast as x86-64 `cvttsd2si` computes it: truncation, or `INT_MIN` for NaN and for
-/// values outside the `i32` range (Rust's `as` saturates instead).
-fn cvtt(x: f64) -> i32 {
-    if x > -2_147_483_649.0 && x < 2_147_483_648.0 {
-        x as i32
-    } else {
-        i32::MIN
     }
 }
 

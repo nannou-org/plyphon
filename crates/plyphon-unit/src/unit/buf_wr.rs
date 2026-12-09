@@ -40,7 +40,11 @@ impl Unit for BufWr {
         ctx.outs.audio(0).fill(0.0);
 
         let ins = ctx.ins; // `Copy`; borrows the wires, not `ctx`, so we can also take `&mut buffer`.
-        let bufnum = ins.control(Self::BUFNUM).max(0.0) as usize;
+        let bufnum = unit::io::snd_buf_index(
+            ctx.buffers,
+            &ctx.local_bufs,
+            ins.control(Self::BUFNUM).max(0.0) as usize,
+        );
         let looping = ins.control(Self::LOOP) != 0.0;
         let block = ctx.audio.block_size;
         let num_channels = self.num_channels as usize;

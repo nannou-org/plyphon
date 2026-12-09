@@ -319,6 +319,13 @@ pub enum NodeMsgKind {
     /// `Poll`/`Dpoll`: post `label: value` to the host's console (no OSC form). `reply_id` carries the
     /// optional trigger id (scsynth's `trigid`); the polled value is `values[0]`.
     Poll,
+    /// A `LocalIn` constructor could not use its declared local bus (no OSC form).
+    LocalInWidth {
+        /// Whether the local bus is audio-rate.
+        audio: bool,
+        /// Requested width when the bus is too narrow, or `None` when the bus is absent.
+        channels: Option<u32>,
+    },
 }
 
 /// A message a unit emits from the audio thread for the host - `SendReply`'s analogue of [`Trigger`],
@@ -479,12 +486,71 @@ impl<'a> NodeOpSink<'a> {
 pub struct LocalBus<'a> {
     data: &'a mut [f32],
     block_size: usize,
+    stamps: Option<&'a mut [i64]>,
+    stamp: i64,
+    subticks: bool,
 }
 
 impl<'a> LocalBus<'a> {
     /// Wrap the block's local-bus span. Used by the synth process loop.
     pub fn new(data: &'a mut [f32], block_size: usize) -> Self {
-        LocalBus { data, block_size }
+        LocalBus {
+            data,
+            block_size,
+            stamps: None,
+            stamp: 0,
+            subticks: false,
+        }
+    }
+
+    /// Wrap one rate of a graph's declared local bus.
+    pub fn stamped(
+        data: &'a mut [f32],
+        block_size: usize,
+        stamps: &'a mut [i64],
+        stamp: i64,
+        subticks: bool,
+    ) -> Self {
+        LocalBus {
+            data,
+            block_size,
+            stamps: Some(stamps),
+            stamp,
+            subticks,
+        }
+    }
+
+    pub(crate) fn is_declared(&self) -> bool {
+        self.stamps.is_some()
+    }
+
+    pub(crate) fn is_recent(&self, channel: usize) -> bool {
+        self.stamps.as_ref().is_none_or(|stamps| {
+            let diff = self.stamp - stamps[channel];
+            let diff = if self.subticks {
+                diff
+            } else {
+                i64::from(diff as i32)
+            };
+            diff == 1 || diff == 0
+        })
+    }
+
+    pub(crate) fn write(&mut self, channel: usize, samples: &[f32]) {
+        let accumulate = self.stamps.as_mut().is_some_and(|stamps| {
+            let previous = core::mem::replace(&mut stamps[channel], self.stamp);
+            previous == self.stamp
+        });
+        if let Some(dst) = self.channel_mut(channel) {
+            let n = dst.len().min(samples.len());
+            if accumulate {
+                for (d, &s) in dst.iter_mut().zip(samples) {
+                    *d += s;
+                }
+            } else {
+                dst[..n].copy_from_slice(&samples[..n]);
+            }
+        }
     }
 
     /// Number of local channels (0 when the synth has no `LocalIn`/`LocalOut`).
@@ -546,6 +612,12 @@ impl<'a> LocalBufs<'a> {
             samples: &mut *self.samples,
             sample_rate: self.sample_rate,
         }
+    }
+
+    pub(crate) fn is_owned(&self, index: usize, owner: u32) -> bool {
+        self.meta
+            .get(index)
+            .is_some_and(|meta| meta.live == owner + 1)
     }
 
     /// Number of graph-local buffers.

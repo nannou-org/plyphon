@@ -1059,6 +1059,7 @@ impl World {
             pmap_bytes,
             done_bytes,
             local_bytes,
+            local_stamps,
             lbuf_meta_bytes,
             amap_bytes,
             audio_control_bytes,
@@ -1070,6 +1071,7 @@ impl World {
             layout.pmaps.range(),
             layout.done_flags.range(),
             layout.local.range(),
+            layout.local_stamps.range(),
             layout.local_buf_meta.range(),
             layout.amaps.range(),
             layout.audio_control.range(),
@@ -1094,6 +1096,7 @@ impl World {
         // The feedback bus starts silent. Zeroed *once* here, never per block - it persists so a
         // `LocalIn` reads what a `LocalOut` wrote last block (the one-block feedback delay).
         local_bytes.fill(0);
+        cast_slice_mut::<u8, i64>(local_stamps).fill(-1);
         // Every graph-local buffer (`LocalBuf`) starts without storage; each one's storage is
         // appended to the block when it starts, on the first block.
         lbuf_meta_bytes.fill(0);
@@ -1103,8 +1106,20 @@ impl World {
         }
         audio_control_bytes.fill(0);
 
+        // Graph_Ctor allocates the declared audio bus separately. A failed allocation
+        // disables audio feedback while the graph and its control feedback still run.
+        let local_audio = def
+            .local_audio_buses()
+            .filter(|&n| n != 0)
+            .and_then(|n| n.checked_mul(def.block_size() * size_of::<f32>()))
+            .and_then(|bytes| self.pool.alloc(bytes));
+        if let Some(region) = &local_audio {
+            self.pool.slice_mut(region).fill(0);
+        }
+
         Ok(Graph::new(
             region,
+            local_audio,
             aux,
             Arc::clone(def),
             def_id,
@@ -1228,7 +1243,10 @@ impl World {
     /// Release an ended (or never-linked) graph on the audio thread: its block back to the graph
     /// pool, its unit allocations back to the unit pool, and its allocation table to the NRT side.
     fn release_graph(&mut self, graph: Graph) {
-        let (block, aux) = graph.into_parts();
+        let (block, local_audio, aux) = graph.into_parts();
+        if let Some(audio) = local_audio {
+            self.pool.dealloc(audio);
+        }
         self.pool.dealloc(block);
         self.retire_aux(aux);
     }
