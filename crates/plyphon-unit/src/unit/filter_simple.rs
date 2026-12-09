@@ -59,7 +59,7 @@ impl Unit for HPZ1 {
 
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let mut x1 = self.x1;
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.audio(0)) {
+        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(ctx.ins.signal(0)) {
             let x0 = x as f64;
             *o = (0.5 * (x0 - x1)) as f32;
             x1 = x0;
