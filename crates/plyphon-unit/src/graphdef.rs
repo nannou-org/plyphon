@@ -461,7 +461,7 @@ pub fn build_layout(
     };
     let local_stamps = Span {
         off: align_up(local.off + local.len, 8),
-        len: num_local_stamps * size_of::<u64>(),
+        len: num_local_stamps * size_of::<i64>(),
     };
     // One `LocalBufMeta` per graph-local buffer (`LocalBuf`), `u32`-aligned after the local bus.
     let local_buf_meta = Span {

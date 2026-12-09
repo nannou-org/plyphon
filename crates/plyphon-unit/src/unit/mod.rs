@@ -486,8 +486,9 @@ impl<'a> NodeOpSink<'a> {
 pub struct LocalBus<'a> {
     data: &'a mut [f32],
     block_size: usize,
-    stamps: Option<&'a mut [u64]>,
-    stamp: u64,
+    stamps: Option<&'a mut [i64]>,
+    stamp: i64,
+    subticks: bool,
 }
 
 impl<'a> LocalBus<'a> {
@@ -498,6 +499,7 @@ impl<'a> LocalBus<'a> {
             block_size,
             stamps: None,
             stamp: 0,
+            subticks: false,
         }
     }
 
@@ -505,14 +507,16 @@ impl<'a> LocalBus<'a> {
     pub fn stamped(
         data: &'a mut [f32],
         block_size: usize,
-        stamps: &'a mut [u64],
-        stamp: u64,
+        stamps: &'a mut [i64],
+        stamp: i64,
+        subticks: bool,
     ) -> Self {
         LocalBus {
             data,
             block_size,
             stamps: Some(stamps),
             stamp,
+            subticks,
         }
     }
 
@@ -521,9 +525,15 @@ impl<'a> LocalBus<'a> {
     }
 
     pub(crate) fn is_recent(&self, channel: usize) -> bool {
-        self.stamps
-            .as_ref()
-            .is_none_or(|stamps| self.stamp - stamps[channel] <= 1)
+        self.stamps.as_ref().is_none_or(|stamps| {
+            let diff = self.stamp - stamps[channel];
+            let diff = if self.subticks {
+                diff
+            } else {
+                i64::from(diff as i32)
+            };
+            diff == 1 || diff == 0
+        })
     }
 
     pub(crate) fn write(&mut self, channel: usize, samples: &[f32]) {

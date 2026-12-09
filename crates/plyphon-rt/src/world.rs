@@ -1096,7 +1096,7 @@ impl World {
         // The feedback bus starts silent. Zeroed *once* here, never per block - it persists so a
         // `LocalIn` reads what a `LocalOut` wrote last block (the one-block feedback delay).
         local_bytes.fill(0);
-        local_stamps.fill(0);
+        cast_slice_mut::<u8, i64>(local_stamps).fill(-1);
         // Every graph-local buffer (`LocalBuf`) starts without storage; each one's storage is
         // appended to the block when it starts, on the first block.
         lbuf_meta_bytes.fill(0);

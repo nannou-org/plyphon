@@ -616,7 +616,7 @@ impl SynthDef {
                     return Err(BuildError::InvalidLocalCounts);
                 }
                 let local_bytes = buffers as u64 * size_of::<LocalBufMeta>() as u64
-                    + (audio as u64 + control as u64) * size_of::<u64>() as u64
+                    + (audio as u64 + control as u64) * size_of::<i64>() as u64
                     + control as u64 * size_of::<f32>() as u64;
                 if local_bytes > isize::MAX as u64 {
                     return Err(BuildError::InvalidLocalCounts);

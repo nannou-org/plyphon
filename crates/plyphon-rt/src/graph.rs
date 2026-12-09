@@ -679,10 +679,13 @@ impl Graph {
                         done: DoneState::new(&*done_flags, &mut done_flag),
                         node_ops: NodeOpSink::new(&mut *block.node_ops, block.node_op_cap),
                         local: if let Some(channels) = def.local_audio_buses() {
-                            let stamp = if construct {
-                                block.buf_counter
+                            // scsynth increments the world counter after processing the block.
+                            let buf_counter = i64::from((block.buf_counter - 1) as i32);
+                            let subticks = !construct && (bs != world_bs || resample != 1);
+                            let stamp = if subticks {
+                                buf_counter * num_ticks as i64 + tick as i64
                             } else {
-                                (block.buf_counter - 1) * num_ticks as u64 + tick as u64 + 1
+                                buf_counter
                             };
                             let (audio_stamps, control_stamps) =
                                 local_stamps.split_at_mut(channels);
@@ -692,9 +695,9 @@ impl Graph {
                                 } else {
                                     cast_slice_mut(audio_bus)
                                 };
-                                LocalBus::stamped(samples, bs, audio_stamps, stamp)
+                                LocalBus::stamped(samples, bs, audio_stamps, stamp, subticks)
                             } else {
-                                LocalBus::stamped(&mut *local, 1, control_stamps, stamp)
+                                LocalBus::stamped(&mut *local, 1, control_stamps, stamp, subticks)
                             }
                         } else {
                             LocalBus::new(&mut *local, bs)
@@ -866,7 +869,7 @@ struct Spans<'p> {
     pmaps: &'p [u32],
     done_flags: &'p mut [u32],
     local: &'p mut [f32],
-    local_stamps: &'p mut [u64],
+    local_stamps: &'p mut [i64],
     audio_bus: &'p mut [u8],
     lbuf_meta: &'p mut [LocalBufMeta],
     amaps: &'p [u32],

@@ -170,11 +170,12 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
         ],
         ..SynthDef::default()
     };
-    for (width, control, audio) in [
-        (1, [0.75, 0.75, 33.0], [0.75, 0.25, 0.25]),
-        (32_768, [0.75, 0.75, 33.0], [0.0; 3]),
+    for (start_block, width, control, audio) in [
+        (0, 1, [0.0, 0.0, 33.0], [0.0, 0.25, 0.25]),
+        (1, 1, [0.75, 0.75, 33.0], [0.75, 0.25, 0.25]),
+        (1, 32_768, [0.75, 0.75, 33.0], [0.0; 3]),
         // Stamps alone need nearly 16 GiB. The native allocator can wrap its bin remainder.
-        (i32::MAX, [0.0; 3], [0.0; 3]),
+        (1, i32::MAX, [0.0; 3], [0.0; 3]),
     ] {
         let mut def = def.clone();
         def.local_audio_buses = width;
@@ -191,7 +192,9 @@ fn v3_uses_the_declared_local_buffer_indices_and_bus_widths() {
             ..Options::default()
         });
         ctl.add_synthdef_header(def, header);
-        world.fill(&mut [0.0; 128], 2);
+        for _ in 0..start_block {
+            world.fill(&mut [0.0; 128], 2);
+        }
         let started = ctl.synth_new("local", ROOT_GROUP_ID, AddAction::Tail);
         if usize::BITS == 32 && width == i32::MAX {
             assert!(matches!(
