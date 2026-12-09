@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/nannou-org/plyphon/compare/plyphon-dsp-v0.2.0...plyphon-dsp-v0.2.1) - 2026-12-09
+
+### Other
+
+- Cast LocalBuf's index as LocalBuf_Ctor does
+- Pin odd wavetable fills and x86 OSC casts to compiled scsynth
+- Fill odd-length wavetables and cast OSC floats as x86-64 scsynth does
+- Run buffer generators against live samples
+- Port the b_gen sine and cheby fills exactly from scsynth
+
 ## [0.2.0](https://github.com/nannou-org/plyphon/compare/plyphon-dsp-v0.1.0...plyphon-dsp-v0.2.0) - 2026-09-26
 
 ### Added

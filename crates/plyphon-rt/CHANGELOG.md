@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/nannou-org/plyphon/compare/plyphon-rt-v0.2.0...plyphon-rt-v0.3.0) - 2026-12-09
+
+### Other
+
+- Cast LocalBuf's index as LocalBuf_Ctor does
+- Start local bus stamps at -1 as Graph_Ctor does
+- Reserve local bus stamps in the synth allocation
+- Keep control feedback when audio local allocation fails
+- Use SCgf v3 local buffer and bus declarations
+- Read demand buffers in frame order at the trigger sample
+- Clear AudioControl feedback marks when output zero remaps
+- Read control UGens through their bus maps
+- Fill an undersized PreparePartConv buffer's in-range part
+- Port PreparePartConv from scsynth
+- Run buffer generators against live samples
+- Match scsynth node notifications and tree dumps
+- Run done actions on group neighbours at once, trace groups and drop the node-op cap, as scsynth does
+- Run done actions through scsynth's node calc functions
+- Apply a constructor's done action as scsynth does
+- Flush LagControl's one-pole with zapgremlins, as scsynth does
+
 ## [0.2.0](https://github.com/nannou-org/plyphon/compare/plyphon-rt-v0.1.1...plyphon-rt-v0.2.0) - 2026-09-26
 
 ### Added
