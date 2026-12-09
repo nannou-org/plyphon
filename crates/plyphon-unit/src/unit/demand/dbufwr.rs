@@ -7,49 +7,47 @@ use crate::unit::demand::{BuiltDemandUnit, DemandCtx, DemandUnit, demand_unit_sp
 use crate::unit::registry::{BuildContext, DemandUnitDef};
 use plyphon_dsp::buffer::sc_loop;
 
-/// `Dbufwr(input, bufnum, phase, loop)`: on each demand, writes `input` into buffer `bufnum` at the
-/// (truncated) flat index `phase` (wrapping into the buffer, or clamping to the ends when `loop` is 0),
-/// then returns `input` - so it passes the value through, like scsynth. An exhausted `input` or `phase`
-/// (`NaN`) writes nothing and returns `NaN`; a missing or empty buffer writes nothing. Like scsynth it
-/// indexes the interleaved sample array flat (the mono case).
-///
-/// Stateless: the `Pod` state is just padding for a non-zero slot.
+/// `Dbufwr(bufnum, phase, input, loop)` writes its value to the first channel of the requested frame.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Dbufwr {
     _pad: u32,
 }
 
-impl Dbufwr {
-    const INPUT: usize = 0;
-    const BUFNUM: usize = 1;
-    const PHASE: usize = 2;
-    const LOOP: usize = 3;
-}
-
 impl DemandUnit for Dbufwr {
     fn reset(&mut self, ctx: &mut DemandCtx<'_>) {
-        ctx.reset(Self::INPUT);
-        ctx.reset(Self::BUFNUM);
-        ctx.reset(Self::PHASE);
-        ctx.reset(Self::LOOP);
+        ctx.reset_buffer(3, 1..3);
     }
 
     fn produce(&mut self, ctx: &mut DemandCtx<'_>) -> f32 {
-        let value = ctx.demand(Self::INPUT);
-        let bufnum = ctx.demand(Self::BUFNUM);
-        let phase = ctx.demand(Self::PHASE);
-        let looping = ctx.demand(Self::LOOP) != 0.0;
-        // An exhausted input or phase terminates the writer (and writes nothing this demand).
-        if value.is_nan() || phase.is_nan() {
+        let looping = ctx.buffer_loop(3);
+        let fbufnum = ctx.demand(0);
+        if fbufnum.is_nan() {
             return f32::NAN;
         }
-        let bufnum = bufnum.max(0.0) as usize;
-        if let Some(mut buffer) = ctx.buffer_mut(bufnum).filter(|b| b.num_frames() > 0) {
-            // `loopMax`: whole buffer when looping, last frame when not (scsynth's bound).
-            let loop_max = (buffer.num_frames() - usize::from(!looping)) as f64;
-            let (index, _) = sc_loop(phase as f64, loop_max, looping);
-            buffer.set_flat(index as usize, value);
+        let bufnum = ctx.buffer_number(fbufnum);
+        let Some(buffer) = ctx.buffer(bufnum).filter(|buffer| buffer.num_frames() > 0) else {
+            ctx.mark_done();
+            return 0.0;
+        };
+        let limit = (buffer.num_frames() - usize::from(!looping)) as f64;
+        let channels = buffer.num_channels();
+        let phase = ctx.demand(1);
+        if phase.is_nan() {
+            return f32::NAN;
+        }
+        let value = ctx.demand(2);
+        if value.is_nan() {
+            return f32::NAN;
+        }
+        let (frame, done) = sc_loop(phase as f64, limit, looping);
+        if done {
+            ctx.mark_done();
+        }
+        // A non-finite wrapped phase has no native frame index. Rust maps NaN to frame zero.
+        let index = frame as usize * channels;
+        if let Some(mut buffer) = ctx.buffer_mut(bufnum) {
+            buffer.set_flat(index, value);
         }
         value
     }

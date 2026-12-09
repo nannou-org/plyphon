@@ -106,7 +106,7 @@ pub const MAX_DEMAND_DEPTH: usize = 16;
 /// (`== 0`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum Op {
-    Produce,
+    Produce(usize),
     Reset,
     /// Construct the unit (scsynth's `*_Ctor`), once, in the constructor pass.
     Init,
@@ -173,6 +173,8 @@ pub struct DemandVtbl {
     pub inputs: Box<[InputSource]>,
     /// Byte offset of this unit's state within the demand-state span.
     pub state_offset: usize,
+    /// Byte offset of the demand unit's last output.
+    pub output_offset: usize,
     /// Exactly `size_of::<T>()` - the bytes this unit's state occupies (`<= MAX_DEMAND_STATE`).
     pub state_size: usize,
     /// Byte offset of this unit's aux region within the demand-state span. The regions follow every
@@ -180,6 +182,13 @@ pub struct DemandVtbl {
     pub aux_offset: usize,
     /// Bytes of this unit's aux region (`0` for most units).
     pub aux_size: usize,
+}
+
+impl DemandVtbl {
+    /// Read the done flag set by a demand calc.
+    pub fn is_done(&self, arena: &[u8]) -> bool {
+        arena[self.output_offset + 4] != 0
+    }
 }
 
 /// A built demand unit: its vtable plus the initial state image. Produced off the audio thread by a
@@ -285,6 +294,9 @@ pub struct DemandCtx<'a> {
     audio_wires: &'a [f32],
     control_wires: &'a [f32],
     block_size: usize,
+    sample: usize,
+    reset_output: Option<f32>,
+    done: bool,
     buffers: &'a mut BufferTable,
     local_bufs: LocalBufs<'a>,
     node_id: i32,
@@ -309,6 +321,19 @@ impl<'a> DemandCtx<'a> {
     /// Demand the next value of input `k` (scsynth's `DEMANDINPUT_A`). A nested demand unit is pulled
     /// recursively; a constant or wire input just returns its current value.
     pub fn demand(&mut self, k: usize) -> f32 {
+        self.read_input(k, Op::Produce(self.sample), self.sample)
+    }
+
+    // DEMANDINPUT and the non-demand IN0 paths read at sample zero.
+    fn demand_first_sample(&mut self, k: usize) -> f32 {
+        self.read_input(k, Op::Produce(0), 0)
+    }
+
+    fn read_reset_input(&mut self, k: usize) -> f32 {
+        self.read_input(k, Op::Reset, 0)
+    }
+
+    fn read_input(&mut self, k: usize, op: Op, sample: usize) -> f32 {
         match self.inputs[k] {
             // The recursive pull threads a fresh `DemandWorld` built from this ctx's own disjoint
             // fields (arena, buffers, node_msgs are separate borrows), so a nested source still reaches
@@ -329,36 +354,55 @@ impl<'a> DemandCtx<'a> {
                     fft: self.fft,
                 },
                 d as usize,
-                Op::Produce,
+                op,
             ),
             InputSource::Constant(v) => v,
             InputSource::Control(w) | InputSource::Scalar(w) => self.control_wires[w as usize],
-            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size],
+            InputSource::Audio(w) => self.audio_wires[w as usize * self.block_size + sample],
         }
     }
 
     /// Reset input `k` (scsynth's `RESETINPUT`). Only demand-rate inputs carry state to reset; a
     /// constant or wire input is a no-op.
     pub fn reset(&mut self, k: usize) {
-        if let InputSource::Demand(d) = self.inputs[k] {
-            pull(
-                self.plan,
-                &mut *self.arena,
-                self.audio_wires,
-                self.control_wires,
-                self.block_size,
-                &mut DemandWorld {
-                    buffers: &mut *self.buffers,
-                    local_bufs: &mut self.local_bufs,
-                    node_id: self.node_id,
-                    node_msgs: &mut self.node_msgs,
-                    buf_counter: self.buf_counter,
-                    rgen: &mut *self.rgen,
-                    fft: self.fft,
-                },
-                d as usize,
-                Op::Reset,
-            );
+        if self.is_demand(k) {
+            self.read_reset_input(k);
+        }
+    }
+
+    fn mark_done(&mut self) {
+        self.done = true;
+    }
+
+    fn reset_buffer(&mut self, loop_input: usize, payload: core::ops::Range<usize>) {
+        self.read_reset_input(loop_input);
+        let number = self.read_reset_input(0);
+        if number.is_nan() {
+            self.reset_output = Some(f32::NAN);
+        } else if self.buffer(self.buffer_number(number)).is_none() {
+            self.reset_output = Some(0.0);
+            self.mark_done();
+        } else {
+            for input in payload {
+                self.reset(input);
+            }
+        }
+    }
+
+    fn buffer_loop(&mut self, k: usize) -> bool {
+        let value = self.demand(k);
+        // On x86-64, the native cast gives INT32_MIN for NaN. Rust's cast gives zero.
+        value as i32 != 0 || value.is_nan()
+    }
+
+    fn buffer_number(&self, value: f32) -> usize {
+        // The native signed cast clamps overflow to buffer zero on x86-64.
+        // Rust's unsigned cast reaches the same fallback when the index exceeds capacity.
+        let number = value.max(0.0) as usize;
+        if number >= self.buffers.capacity() + self.local_bufs.len() {
+            0
+        } else {
+            number
         }
     }
 
@@ -469,7 +513,10 @@ fn pull(
     let aux = &mut above[..v.aux_size];
     let mut buf = StateBuf([0u8; MAX_DEMAND_STATE]);
     buf.0[..size].copy_from_slice(&arena[off..off + size]);
-    let out = {
+    let output_offset = v.output_offset;
+    let previous = *bytemuck::from_bytes::<f32>(&arena[output_offset..output_offset + 4]);
+    let done = v.is_done(arena);
+    let (out, done) = {
         let mut ctx = DemandCtx {
             plan,
             arena: &mut *arena,
@@ -478,6 +525,12 @@ fn pull(
             audio_wires,
             control_wires,
             block_size,
+            sample: match op {
+                Op::Produce(sample) => sample,
+                _ => 0,
+            },
+            reset_output: None,
+            done,
             // Reborrow the world for this level; the inner `node_msgs` sink is reborrowed by value so
             // `DemandCtx` keeps a single lifetime while still being able to recurse.
             buffers: &mut *world.buffers,
@@ -488,19 +541,22 @@ fn pull(
             rgen: &mut *world.rgen,
             fft: world.fft,
         };
-        match op {
-            Op::Produce => (v.produce)(&mut buf.0[..size], &mut ctx),
+        let out = match op {
+            Op::Produce(_) => (v.produce)(&mut buf.0[..size], &mut ctx),
             Op::Reset => {
                 (v.reset)(&mut buf.0[..size], &mut ctx);
-                0.0
+                ctx.reset_output.unwrap_or(previous)
             }
             Op::Init => {
                 (v.init)(&mut buf.0[..size], &mut ctx);
                 0.0
             }
-        }
+        };
+        (out, ctx.done)
     };
     arena[off..off + size].copy_from_slice(&buf.0[..size]);
+    *bytemuck::from_bytes_mut::<f32>(&mut arena[output_offset..output_offset + 4]) = out;
+    arena[output_offset + 4] = u8::from(done);
     out
 }
 
@@ -538,8 +594,12 @@ impl<'a> DemandAccess<'a> {
         }
     }
 
-    /// Pull the next value of demand unit `unit`, threading the consumer's [`DemandWorld`] reach.
+    /// Pull the next value of demand unit `unit` at the start of the block.
     pub fn produce(&mut self, world: &mut DemandWorld<'_, '_>, unit: usize) -> f32 {
+        self.produce_at(world, unit, 0)
+    }
+
+    fn produce_at(&mut self, world: &mut DemandWorld<'_, '_>, unit: usize, sample: usize) -> f32 {
         pull(
             self.plan,
             &mut *self.state,
@@ -548,7 +608,7 @@ impl<'a> DemandAccess<'a> {
             self.block_size,
             world,
             unit,
-            Op::Produce,
+            Op::Produce(sample),
         )
     }
 
@@ -597,6 +657,21 @@ pub fn demand_next(
 ) -> f32 {
     match ins.source(input) {
         InputSource::Demand(d) => demand.produce(world, d as usize),
+        _ => ins.control(input),
+    }
+}
+
+/// Read a consumer input at its trigger sample (scsynth's `DEMANDINPUT_A`).
+pub fn demand_next_at(
+    ins: &Inputs<'_>,
+    demand: &mut DemandAccess<'_>,
+    world: &mut DemandWorld<'_, '_>,
+    input: usize,
+    sample: usize,
+) -> f32 {
+    match ins.source(input) {
+        InputSource::Demand(d) => demand.produce_at(world, d as usize, sample),
+        InputSource::Audio(_) => ins.audio(input)[sample],
         _ => ins.control(input),
     }
 }

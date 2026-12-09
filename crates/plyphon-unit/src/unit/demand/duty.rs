@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
-use crate::unit::demand::{DemandAccess, DemandWorld, demand_next, demand_reset};
+use crate::unit::demand::{DemandAccess, DemandWorld, demand_next, demand_next_at, demand_reset};
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{BuiltUnit, DoneAction, Inputs, NodeOpSink, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::rate::Rate;
@@ -58,7 +58,7 @@ fn reset_stage(
             demand_reset(ins, demand, world, level);
             demand_reset(ins, demand, world, dur);
             *count = 0.0;
-            *prev_reset += demand_next(ins, demand, world, reset) * sr;
+            *prev_reset += demand_next_at(ins, demand, world, reset, frame) * sr;
         } else {
             *prev_reset -= 1.0;
         }
@@ -140,8 +140,10 @@ impl Duty {
     /// Demand the next duration (in frames) and level when the count elapses, as scsynth's
     /// `count = DEMANDINPUT_A(duty_dur) * sr + count`. scsynth calls DoneAction for each exhausted
     /// source, including when both run out together.
+    #[allow(clippy::too_many_arguments)]
     fn refill(
         &mut self,
+        frame: usize,
         ins: &Inputs<'_>,
         demand: &mut DemandAccess<'_>,
         world: &mut DemandWorld<'_, '_>,
@@ -151,7 +153,7 @@ impl Duty {
         // An exhausted dur stream poisons the count: `count <= 0` is never true again, so the unit
         // freezes on its held level and `doneAction` fires exactly once. Only a reset (`count = 0`)
         // revives it.
-        self.count += demand_next(ins, demand, world, Self::DUR) * sr;
+        self.count += demand_next_at(ins, demand, world, Self::DUR, frame) * sr;
         if self.count.is_nan() {
             ops.done(
                 world.node_id,
@@ -159,7 +161,7 @@ impl Duty {
             );
         }
         // The level is still pulled (and output) on the exhausting refill, as in scsynth.
-        let level = demand_next(ins, demand, world, Self::LEVEL);
+        let level = demand_next_at(ins, demand, world, Self::LEVEL, frame);
         if level.is_nan() {
             // An exhausted level stream holds the previous value and *also* fires `doneAction`
             // (scsynth's `if (sc_isnan(x)) { x = prevout; DoneAction(...); }`).
@@ -194,7 +196,7 @@ impl Duty {
             sr,
         );
         if self.count <= 0.0 {
-            self.refill(ins, demand, world, sr, ops);
+            self.refill(frame, ins, demand, world, sr, ops);
         }
         self.count -= 1.0;
         self.level

@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
-use crate::unit::demand::{DemandWorld, demand_next, demand_reset};
+use crate::unit::demand::{DemandWorld, demand_next_at, demand_reset};
 use crate::unit::registry::{BuildContext, UnitDef};
 use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::rate::Rate;
@@ -71,7 +71,7 @@ impl Demand {
 
     /// Demand the next value from each source into `prev_out` (rising `trig`). An exhausted source
     /// (`NaN`) keeps its previous value.
-    fn pull_all(&mut self, ctx: &mut ProcessCtx<'_>) {
+    fn pull_all(&mut self, ctx: &mut ProcessCtx<'_>, sample: usize) {
         let mut world = DemandWorld {
             buffers: &mut *ctx.buffers,
             local_bufs: &mut ctx.local_bufs,
@@ -82,14 +82,17 @@ impl Demand {
             fft: ctx.fft,
         };
         for k in 0..self.num_outputs as usize {
-            let x = demand_next(
+            let x = demand_next_at(
                 &ctx.ins,
                 &mut ctx.demand,
                 &mut world,
                 Self::FIRST_SOURCE + k,
+                sample,
             );
             if !x.is_nan() {
                 self.prev_out[k] = x;
+            } else {
+                ctx.done.mark_done();
             }
         }
     }
@@ -112,7 +115,7 @@ impl Unit for Demand {
                     self.reset_sources(ctx);
                 }
                 if trig > 0.0 && self.prev_trig <= 0.0 {
-                    self.pull_all(ctx);
+                    self.pull_all(ctx, i);
                 }
                 for k in 0..n {
                     ctx.outs.audio(k)[i] = self.prev_out[k];
@@ -127,7 +130,7 @@ impl Unit for Demand {
                 self.reset_sources(ctx);
             }
             if trig > 0.0 && self.prev_trig <= 0.0 {
-                self.pull_all(ctx);
+                self.pull_all(ctx, 0);
             }
             for k in 0..n {
                 *ctx.outs.control(k) = self.prev_out[k];

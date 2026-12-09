@@ -399,6 +399,7 @@ pub fn build_layout(
     num_local_channels: usize,
     num_local_bufs: usize,
     num_audio_params: usize,
+    num_demand_units: usize,
     block_size: usize,
 ) -> (BlockLayout, Vec<usize>, Vec<usize>, Vec<usize>) {
     let pack = |slots: &[(usize, usize)]| -> (Vec<usize>, usize) {
@@ -442,7 +443,7 @@ pub fn build_layout(
     // One `u32` done flag per calc unit (`state_slots.len()`), `u32`-aligned after the param maps.
     let done_flags = Span {
         off: pmaps.off + pmaps.len,
-        len: state_slots.len() * 4,
+        len: (state_slots.len() + num_demand_units) * 4,
     };
     // The per-synth local feedback bus: `num_local_channels * block_size` `f32`s, channel-major,
     // 4-byte-aligned after the done flags.
@@ -499,7 +500,8 @@ mod tests {
     /// Lay out a block with a single 8-byte state slot and the given aux slots, returning the layout
     /// and the per-unit aux offsets. Everything but `aux_slots` is held fixed.
     fn layout(aux_slots: &[(usize, usize)]) -> (super::BlockLayout, alloc::vec::Vec<usize>) {
-        let (l, _state, _demand, aux) = build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 64);
+        let (l, _state, _demand, aux) =
+            build_layout(&[(8, 4)], &[], aux_slots, 4, 1, 0, 0, 0, 0, 64);
         (l, aux)
     }
 

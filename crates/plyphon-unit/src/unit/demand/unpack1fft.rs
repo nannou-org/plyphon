@@ -96,7 +96,7 @@ impl Unpack1Fft {
         }
         // The chain index is an ordinary signal input, carrying the frame's buffer number or a
         // negative value between frames.
-        let fbufnum = ctx.demand(Self::CHAIN);
+        let fbufnum = ctx.demand_first_sample(Self::CHAIN);
         if fbufnum < 0.0 {
             return;
         }

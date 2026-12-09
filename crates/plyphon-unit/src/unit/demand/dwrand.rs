@@ -48,7 +48,7 @@ impl Dwrand {
         if k < 0 || k as usize >= ctx.num_inputs() || ctx.is_demand(k as usize) {
             0.0
         } else {
-            ctx.demand(k as usize)
+            ctx.demand_first_sample(k as usize)
         }
     }
 
