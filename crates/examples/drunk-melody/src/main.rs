@@ -205,15 +205,15 @@ mod tests {
             "should be pitched, got {crossings} crossings"
         );
 
-        // The walk should visit different pitches: compare the dominant zero-cross rate in the first
-        // vs the last third of the render - a static note would match, a walk very likely won't.
-        let third = frames / 3;
-        let cross = |s: &[f32]| s.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
-        let early = cross(&out[..third]);
-        let late = cross(&out[2 * third..]);
+        // The walk should visit different pitches: compare the zero-cross rates of the eighth-second
+        // windows - a static note holds the rate steady.
+        let rates = out
+            .chunks(SR as usize / 8)
+            .map(|s| s.windows(2).filter(|w| w[0] * w[1] < 0.0).count());
+        let (low, high) = (rates.clone().min().unwrap(), rates.max().unwrap());
         assert!(
-            early.abs_diff(late) * 20 > early.max(late),
-            "the pitch should wander over time (early {early}, late {late})"
+            high > 2 * low,
+            "the pitch should wander over time (lowest {low}, highest {high})"
         );
     }
 }

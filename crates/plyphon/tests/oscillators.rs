@@ -385,8 +385,8 @@ fn formant_peaks_at_the_formant_frequency() {
 fn band_limited_saw_aliases_less_than_lfsaw() {
     // A high fundamental: the band-limited Saw should put far less energy at an aliased,
     // non-harmonic frequency than the naive LFSaw.
-    let high = 6000.0;
-    let alias = 1234.0; // not a harmonic of 6000
+    let high = 6100.0;
+    let alias = 800.0; // the 8th harmonic, 48.8 kHz, folds to 800 Hz at 48 kHz
     let saw = render_osc("Saw", vec![InputRef::Constant(high)]);
     let lfsaw = render_osc("LFSaw", vec![InputRef::Constant(high)]);
     assert!(
