@@ -13,6 +13,14 @@ use crate::math;
 /// Number of samples in one cycle of the sine table (matching scsynth's default).
 pub const SINE_SIZE: usize = 16384;
 
+/// Number of samples in one cycle of the [`Wavetables::dsf_sine`] and [`Wavetables::cosecant`]
+/// tables (scsynth's `kSineSize`).
+pub const DSF_SIZE: usize = 8192;
+
+/// The [`Wavetables::cosecant`] entry that marks a sine too near zero to invert (scsynth's
+/// `kBadValue`).
+pub const BAD_VALUE: f32 = 1e20;
+
 /// The wavetables shared by oscillator units.
 ///
 /// Tables carry one guard sample (a copy of index 0) past the end so linear interpolation can read
@@ -21,6 +29,11 @@ pub const SINE_SIZE: usize = 16384;
 pub struct Wavetables {
     /// One cycle of a sine, `SINE_SIZE + 1` samples (`sine[i] == sin(TAU * i / SINE_SIZE)`).
     sine: Vec<f32>,
+    /// One cycle of a sine, `DSF_SIZE + 1` samples (scsynth's `gSine`).
+    dsf_sine: Vec<f32>,
+    /// The reciprocal of each [`dsf_sine`](Self::dsf_sine) sample, [`BAD_VALUE`] near the zeros
+    /// (scsynth's `gInvSine`).
+    cosecant: Vec<f32>,
 }
 
 impl Wavetables {
@@ -31,12 +44,44 @@ impl Wavetables {
             let phase = (i as f64) / (SINE_SIZE as f64) * TAU;
             sine.push(math::sin(phase) as f32);
         }
-        Wavetables { sine }
+
+        let index_to_phase = TAU / DSF_SIZE as f64;
+        let mut dsf_sine = Vec::with_capacity(DSF_SIZE + 1);
+        let mut cosecant = Vec::with_capacity(DSF_SIZE + 1);
+        for i in 0..=DSF_SIZE {
+            let d = math::sin(i as f64 * index_to_phase) as f32;
+            dsf_sine.push(d);
+            cosecant.push((1.0 / d as f64) as f32);
+        }
+        let half = DSF_SIZE / 2;
+        for i in 0..=8 {
+            for j in [i, DSF_SIZE - i, half - i, half + i] {
+                cosecant[j] = BAD_VALUE;
+            }
+        }
+
+        Wavetables {
+            sine,
+            dsf_sine,
+            cosecant,
+        }
     }
 
     /// One cycle of a sine with a trailing guard sample (`SINE_SIZE + 1` samples).
     pub fn sine(&self) -> &[f32] {
         &self.sine
+    }
+
+    /// One cycle of a sine with a trailing guard sample (`DSF_SIZE + 1` samples), as the
+    /// band-limited `Saw` and `Pulse` read it.
+    pub fn dsf_sine(&self) -> &[f32] {
+        &self.dsf_sine
+    }
+
+    /// The cosecant of each [`dsf_sine`](Self::dsf_sine) sample (`DSF_SIZE + 1` samples), with
+    /// [`BAD_VALUE`] within 8 samples of the zeros at `0`, `DSF_SIZE / 2` and `DSF_SIZE`.
+    pub fn cosecant(&self) -> &[f32] {
+        &self.cosecant
     }
 }
 
