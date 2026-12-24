@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/nannou-org/plyphon/compare/plyphon-osc-v0.2.1...plyphon-osc-v0.2.2) - 2026-12-24
+
+### Other
+
+- updated the following local packages: plyphon-dsp, plyphon, plyphon-buffers
+
 ## [0.2.1](https://github.com/nannou-org/plyphon/compare/plyphon-osc-v0.2.0...plyphon-osc-v0.2.1) - 2026-12-09
 
 ### Other
