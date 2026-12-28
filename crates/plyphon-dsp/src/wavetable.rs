@@ -72,8 +72,8 @@ impl Wavetables {
         &self.sine
     }
 
-    /// One cycle of a sine with a trailing guard sample (`DSF_SIZE + 1` samples), as the
-    /// band-limited `Saw` and `Pulse` read it.
+    /// One cycle of a sine with a trailing guard sample (`DSF_SIZE + 1` samples), as `Pan2`
+    /// and the band-limited `Saw` and `Pulse` read it.
     pub fn dsf_sine(&self) -> &[f32] {
         &self.dsf_sine
     }

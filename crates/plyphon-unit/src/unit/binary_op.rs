@@ -4,58 +4,149 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
+use crate::unit::util::glide;
+use crate::unit::{BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::rate::Rate;
 use plyphon_dsp::{math, ops};
 
 /// `a <op> b`, where `<op>` is selected by the SynthDef's `special_index` (matching SuperCollider's
-/// binary operator indices). Each input may be audio- or control-rate; the output is audio-rate.
+/// binary operator indices). Each input may be audio- or control-rate; the output is audio-rate. A
+/// control input beside an audio one glides across the block.
 ///
 /// The operator is stored as its `special_index` selector (re-resolved to a fn once per block) rather
-/// than a fn pointer, so the state is [`Pod`] and lives in the rt-pool; `*_audio` are `0`/`1` flags.
+/// than a fn pointer, so the state is [`Pod`] and lives in the rt-pool.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct BinaryOp {
     op: u32,
-    a_audio: u32,
-    b_audio: u32,
+    /// The control input's value where the last block left it (scsynth's `mPrevA`/`mPrevB`).
+    prev: f32,
 }
 
-impl BinaryOp {
-    /// Run the block with `op` inlined into the loop. Monomorphised per closure at the `process`
-    /// dispatch below, so the hot operators compile to straight-line (vectorizable) loops instead
-    /// of a per-sample indirect call.
-    #[inline(always)]
-    fn run(&self, ctx: &mut ProcessCtx<'_>, op: impl Fn(f32, f32) -> f32 + Copy) {
-        let out = ctx.outs.audio(0);
-        match (self.a_audio != 0, self.b_audio != 0) {
-            (true, true) => {
-                let a = ctx.ins.audio(0);
-                let b = ctx.ins.audio(1);
-                for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-                    *o = op(x, y);
-                }
+/// Run the block with `op` inlined into the loop. Monomorphised per closure at the `process`
+/// dispatches below, so the hot operators compile to straight-line (vectorizable) loops instead
+/// of a per-sample indirect call.
+///
+/// `nova` marks an operator that scsynth runs with nova-simd, whose control inputs glide by its steps,
+/// in blocks of a multiple of 16 samples.
+#[inline(always)]
+fn run(
+    ins: &Inputs<'_>,
+    out: &mut [f32],
+    slope_factor: f32,
+    prev: &mut f32,
+    nova: bool,
+    mut op: impl FnMut(f32, f32) -> f32,
+) {
+    match [0, 1].map(|i| ins.rate(i) == Rate::Audio) {
+        [true, true] => {
+            for ((o, &x), &y) in out.iter_mut().zip(ins.audio(0)).zip(ins.audio(1)) {
+                *o = op(x, y);
             }
-            (true, false) => {
-                let a = ctx.ins.audio(0);
-                let y = ctx.ins.control(1);
-                for (o, &x) in out.iter_mut().zip(a) {
-                    *o = op(x, y);
-                }
+        }
+        [true, false] => {
+            out.copy_from_slice(&ins.audio(0)[..out.len()]);
+            run_control(out, ins.control(1), slope_factor, prev, nova, op);
+        }
+        [false, true] => {
+            out.copy_from_slice(&ins.audio(1)[..out.len()]);
+            run_control(out, ins.control(0), slope_factor, prev, nova, |y, x| {
+                op(x, y)
+            });
+        }
+        [false, false] => {
+            for o in out {
+                *o = op(ins.control(0), ins.control(1));
             }
-            (false, true) => {
-                let x = ctx.ins.control(0);
-                let b = ctx.ins.audio(1);
-                for (o, &y) in out.iter_mut().zip(b) {
-                    *o = op(x, y);
-                }
-            }
-            (false, false) => out.fill(op(ctx.ins.control(0), ctx.ins.control(1))),
         }
     }
 }
 
+/// Apply `op(sample, x)` over the audio input in `out`, with `x` the control input: gliding from
+/// `prev` to `next`, or held where it did not change (scsynth's `*_ak` and `*_ka` calcs).
+#[inline(always)]
+fn run_control(
+    out: &mut [f32],
+    next: f32,
+    slope_factor: f32,
+    prev: &mut f32,
+    nova: bool,
+    mut op: impl FnMut(f32, f32) -> f32,
+) {
+    // The calcs for a one-sample block (`ChooseOneSampleFunc`) read both inputs as they are.
+    if out.len() == 1 {
+        *prev = next;
+    }
+    let x = *prev;
+    if x == next {
+        for o in out {
+            *o = op(*o, x);
+        }
+        return;
+    }
+    let nova = nova && out.len().is_multiple_of(16);
+    let end = glide(out, x, (next - x) * slope_factor, nova, op);
+    // nova-simd's calcs store the new value, the others the value their steps summed to.
+    *prev = if nova { next } else { end };
+}
+
+/// The control input's value for `prev` to start from, as `BinaryOpUGen_Ctor` latches it, so that a
+/// new synth starts without a glide.
+fn first_control(ins: &Inputs<'_>) -> f32 {
+    ins.control((ins.rate(0) == Rate::Audio) as usize)
+}
+
+impl BinaryOp {
+    /// [`run`] with `op` on this unit's inputs and output.
+    #[inline(always)]
+    fn run(&mut self, ctx: &mut ProcessCtx<'_>, op: impl Fn(f32, f32) -> f32) {
+        // The operators for which `ChooseNovaSimdFunc` picks a nova-simd `*_ak`/`*_ka` calc.
+        let nova = matches!(self.op, 0..=2 | 4 | 6..=13 | 25 | 34..=37 | 42);
+        let slope_factor = ctx.own.slope_factor as f32;
+        let out = ctx.outs.audio(0);
+        // The calcs for one-sample blocks and control-rate units have no special cases.
+        if ctx.own.block_size == 1 || !self.run_held(&ctx.ins, out) {
+            run(&ctx.ins, out, slope_factor, &mut self.prev, nova, op);
+        }
+    }
+
+    /// The cases of the `*_ak` and `*_ka` calcs for a control input that did not change which the
+    /// operator would not reproduce. Returns `false` for all others.
+    fn run_held(&self, ins: &Inputs<'_>, out: &mut [f32]) -> bool {
+        let (signal, control) = match [0, 1].map(|i| ins.rate(i)) {
+            [Rate::Audio, Rate::Control] => (0, 1),
+            [Rate::Control, Rate::Audio] => (1, 0),
+            _ => return false,
+        };
+        let x = ins.control(control);
+        if x != self.prev {
+            return false;
+        }
+        let signal = &ins.audio(signal)[..out.len()];
+        match (self.op, control) {
+            (5 | 30, 1) | (31, _) if x == 0.0 => out.copy_from_slice(signal),
+            // `sub_ka`, which scsynth does not run in blocks of a multiple of 16, gives `b` for `0 - b`.
+            (1, 0) if x == 0.0 && !out.len().is_multiple_of(16) => out.copy_from_slice(signal),
+            (2 | 4 | 5 | 32 | 33, _) | (3 | 30, 0) if x == 0.0 => out.fill(0.0),
+            (40, 1) if x <= 0.0 => out.fill(0.0),
+            (4, 1) => {
+                let recip = 1.0 / x;
+                for (o, &a) in out.iter_mut().zip(signal) {
+                    *o = a * recip;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Unit for BinaryOp {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.prev = first_control(&ctx.ins);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         // The hot arithmetic operators - typically the most numerous units in a real graph -
         // dispatch to monomorphised loops; the rest fall back to the table's fn pointer, whose
@@ -86,24 +177,20 @@ impl UnitDef for BinaryOpCtor {
         if ctx.input_rates.len() != 2 {
             return Err(BuildError::WrongInputCount);
         }
-        let a_audio = (ctx.input_rates[0] == Rate::Audio) as u32;
-        let b_audio = (ctx.input_rates[1] == Rate::Audio) as u32;
         // The RNG-driven operators draw fresh randomness per frame, so they build into a
         // stateful variant instead of the pure-fn table.
         if matches!(ctx.special_index, 47 | 48) {
             return Ok(unit_spec(RandBinaryOp {
                 exponential: (ctx.special_index == 48) as u32,
                 audio: (ctx.rate == Rate::Audio) as u32,
-                a_audio,
-                b_audio,
+                prev: 0.0,
             }));
         }
         // Validate now so a bad operator fails at build, not silently at runtime.
         binary_op(ctx.special_index).ok_or(BuildError::UnsupportedOp(ctx.special_index))?;
         Ok(unit_spec(BinaryOp {
             op: ctx.special_index as u32,
-            a_audio,
-            b_audio,
+            prev: 0.0,
         }))
     }
 }
@@ -125,33 +212,39 @@ pub struct RandBinaryOp {
     /// `0`/`1`: control-rate (scsynth's `rrand_1`, unipolar) vs audio-rate (`rrand_aa` family,
     /// bipolar).
     audio: u32,
-    a_audio: u32,
-    b_audio: u32,
+    /// As [`BinaryOp`]'s.
+    prev: f32,
 }
 
 impl Unit for RandBinaryOp {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.prev = first_control(&ctx.ins);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let ProcessCtx {
-            ins, outs, rgen, ..
+            own,
+            ins,
+            outs,
+            rgen,
+            ..
         } = ctx;
-        let a_ctrl = ins.control(0);
-        let b_ctrl = ins.control(1);
-        let a_sig = (self.a_audio != 0).then(|| ins.audio(0));
-        let b_sig = (self.b_audio != 0).then(|| ins.audio(1));
+        let slope_factor = own.slope_factor as f32;
         let exponential = self.exponential != 0;
         let bipolar = self.audio != 0 && !exponential;
-        for (i, o) in outs.audio(0).iter_mut().enumerate() {
-            let xa = a_sig.map_or(a_ctrl, |s| s[i]);
-            let xb = b_sig.map_or(b_ctrl, |s| s[i]);
+        let draw = |xa, xb| {
             let (lo, hi) = if xb > xa { (xa, xb) } else { (xb, xa) };
-            *o = if exponential {
+            if exponential {
                 rgen.next_exprand(lo as f64, hi as f64) as f32
             } else if bipolar {
                 lo + rgen.next_bipolar() * (hi - lo)
             } else {
                 lo + rgen.next_unipolar() * (hi - lo)
-            };
-        }
+            }
+        };
+        let out = outs.audio(0);
+        run(ins, out, slope_factor, &mut self.prev, false, draw);
         DoneAction::Nothing
     }
 }

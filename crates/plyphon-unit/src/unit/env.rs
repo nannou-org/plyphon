@@ -12,6 +12,7 @@
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
+use crate::unit::util::glide;
 use crate::unit::{
     Aux, BuiltUnit, DoneAction, DoneState, InitCtx, Inputs, NodeOpSink, ProcessCtx, Unit,
     unit_spec, unit_spec_pool,
@@ -410,7 +411,7 @@ impl EnvGen {
                     true
                 }
                 env_shape::LINEAR => {
-                    set_slope_vec(b.out, b.level as f32, self.grow as f32);
+                    glide(b.out, b.level as f32, self.grow as f32, true, |_, x| x);
                     b.level += n as f64 * self.grow;
                     true
                 }
@@ -527,18 +528,6 @@ impl UnitDef for EnvGenCtor {
             ..Zeroable::zeroed()
         })
         .with_node_ops(3))
-    }
-}
-
-/// nova-simd's `set_slope_vec_simd` as its SSE build (x86-64) computes it: four lanes from
-/// `set_slope` (`start`, `start + slope`, `start + slope2`, `start + slope2 + slope` with
-/// `slope2 = slope + slope`), each stepped by `4 * slope` every four samples.
-fn set_slope_vec(out: &mut [f32], start: f32, slope: f32) {
-    let slope2 = slope + slope;
-    let mut lanes = [start, start + slope, start + slope2, start + slope2 + slope];
-    for chunk in out.as_chunks_mut::<4>().0 {
-        *chunk = lanes;
-        lanes = lanes.map(|l| l + 4.0 * slope);
     }
 }
 

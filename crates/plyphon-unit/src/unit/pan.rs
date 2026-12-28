@@ -2,10 +2,11 @@
 //! `XFade2`, `LinXFade2`, `Rotate2`, the quad `Pan4`, the `numChans`-around-a-ring `PanAz`, and the
 //! first-order-ambisonic `PanB`/`PanB2`/`BiPanB2` encoders and `DecodeB2` decoder (`PanUGens.cpp`).
 //!
-//! The equal-power units share the same cos/sin law as `Pan2` (scsynth's sine-table lookup, computed
-//! here directly). Following the `Pan2` convention, the position/level controls are read once per block
-//! (constant over the block) rather than slope-interpolated per sample. The ambisonic units encode to /
-//! decode from B-format (`W`, `X`, `Y`, and `Z`) via the `sin`/`cos` of the azimuth (and elevation).
+//! `Pan2` reads its equal-power gains from scsynth's sine table and glides them across the block. Most
+//! other equal-power units compute the same cos/sin law directly, and all other units read the
+//! position/level controls once per block (constant over the block) rather than slope-interpolate them
+//! per sample. The ambisonic units encode to / decode from B-format (`W`, `X`, `Y`, and `Z`) via the
+//! `sin`/`cos` of the azimuth (and elevation).
 
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -13,8 +14,10 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::error::BuildError;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, Outputs, ProcessCtx, Unit, unit_spec};
+use crate::unit::util::glide;
+use crate::unit::{BuiltUnit, DoneAction, Inputs, Outputs, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::math;
+use plyphon_dsp::rate::Rate;
 
 /// Equal-power `(left, right)` gains for `pos` in `[-1, 1]`, scaled by `level`: `pos = -1` is hard
 /// left, `pos = +1` hard right (scsynth's sine-table pan law).
@@ -33,33 +36,85 @@ fn level_or_default(ctx: &ProcessCtx<'_>, idx: usize) -> f32 {
 }
 
 /// `Pan2.ar(in, pos, level)`: pan a mono signal across two channels with an equal-power law - `pos`
-/// runs -1 (hard left) to +1 (hard right), `level` (default 1) scales. Has two outputs (left, right);
-/// `pos`/`level` are taken at control rate (constant over the block).
+/// runs -1 (hard left) to +1 (hard right), `level` (default 1) scales. Has two outputs (left, right).
+/// The gains glide across the block to the current `pos` and `level`; at audio rate, `pos` is read per
+/// sample and `level` glides.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Pan2 {
-    /// The panner is stateless; this pad just keeps its `Pod` state non-zero-sized in the pool.
-    _pad: u32,
+    /// `pos` in the last block.
+    pos: f32,
+    /// `level` where the last block left it.
+    level: f32,
+    /// The left and right gains the last block ended on.
+    amps: [f32; 2],
 }
 
 impl Pan2 {
     const IN: usize = 0;
     const POS: usize = 1;
     const LEVEL: usize = 2;
+
+    /// The left and right gains, from `sine`'s first quarter (scsynth's `mSine`).
+    fn amps(sine: &[f32], pos: f32, level: f32) -> [f32; 2] {
+        let index = math::cvtt((1024.0 * pos + 1024.0 + 0.5) as f64).clamp(0, 2048) as usize;
+        [level * sine[2048 - index], level * sine[index]]
+    }
+
+    /// Copy `in` to `out`, whichever rates the two have.
+    fn read_input(ins: &Inputs<'_>, out: &mut [f32]) {
+        if ins.rate(Self::IN) == Rate::Audio {
+            out.copy_from_slice(&ins.audio(Self::IN)[..out.len()]);
+        } else {
+            out.fill(ins.control(Self::IN));
+        }
+    }
 }
 
 impl Unit for Pan2 {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.pos = ctx.ins.control(Self::POS);
+        self.level = level_or_default(ctx, Self::LEVEL);
+        self.amps = Self::amps(ctx.wavetables.dsf_sine(), self.pos, self.level);
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let (left_gain, right_gain) = equal_power(
-            ctx.ins.control(Self::POS),
-            level_or_default(ctx, Self::LEVEL),
-        );
-        let input = ctx.ins.audio(Self::IN);
-        for (o, &x) in ctx.outs.audio(0).iter_mut().zip(input) {
-            *o = x * left_gain;
+        let sine = ctx.wavetables.dsf_sine();
+        let ins = ctx.ins;
+        let level = level_or_default(ctx, Self::LEVEL);
+        if ctx.ins.rate(Self::POS) == Rate::Audio {
+            // `Pan2_next_aa`
+            let start = self.level;
+            let slope = if level == start {
+                0.0
+            } else {
+                ((level - start) as f64 * ctx.own.slope_factor) as f32
+            };
+            for ch in 0..2 {
+                let out = ctx.outs.audio(ch);
+                Self::read_input(&ins, out);
+                let mut pos = ctx.ins.audio(Self::POS).iter();
+                self.level = glide(out, start, slope, false, |x, level| {
+                    x * Self::amps(sine, *pos.next().unwrap_or(&0.0), level)[ch]
+                });
+            }
+            return DoneAction::Nothing;
         }
-        for (o, &x) in ctx.outs.audio(1).iter_mut().zip(input) {
-            *o = x * right_gain;
+        // `Pan2_next_ak`
+        let pos = ctx.ins.control(Self::POS);
+        let (start, mut slopes) = (self.amps, [0.0; 2]);
+        if pos != self.pos || level != self.level {
+            let slope_factor = ctx.own.slope_factor as f32;
+            self.amps = Self::amps(sine, pos, level);
+            slopes = [0, 1].map(|ch| (self.amps[ch] - start[ch]) * slope_factor);
+            (self.pos, self.level) = (pos, level);
+        }
+        for ch in 0..2 {
+            let out = ctx.outs.audio(ch);
+            Self::read_input(&ins, out);
+            let nova = out.len().is_multiple_of(16);
+            glide(out, start[ch], slopes[ch], nova, |x, amp| x * amp);
         }
         DoneAction::Nothing
     }
@@ -70,7 +125,11 @@ pub struct Pan2Ctor;
 
 impl UnitDef for Pan2Ctor {
     fn build(&self, _ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
-        Ok(unit_spec(Pan2 { _pad: 0 }))
+        Ok(unit_spec(Pan2 {
+            pos: 0.0,
+            level: 0.0,
+            amps: [0.0; 2],
+        }))
     }
 }
 
