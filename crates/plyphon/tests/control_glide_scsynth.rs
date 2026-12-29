@@ -94,3 +94,36 @@ fn control_inputs_glide_as_in_scsynth() {
         );
     }
 }
+
+/// A scalar unit's output is not a control input: scsynth has no special case for `a % 0` with a
+/// scalar `0`. `FreeSelfWhenDone` passes a scalar unit's output through.
+#[test]
+fn scalar_unit_outputs_stay_scalar() {
+    let c = InputRef::Constant;
+    let u = |unit| InputRef::Unit { unit, output: 0 };
+    let mut units = vec![
+        UnitSpec::new("DC", AR, vec![c(1.0)], 1),
+        UnitSpec::new("Rand", Rate::Scalar, vec![c(0.0), c(0.0)], 1),
+        UnitSpec::new("BinaryOpUGen", AR, vec![u(0), u(1)], 1),
+        UnitSpec::new("Rand", Rate::Scalar, vec![c(0.6), c(0.6)], 1),
+        UnitSpec::new("FreeSelfWhenDone", Rate::Control, vec![u(3)], 1),
+        UnitSpec::new("DC", AR, vec![u(4)], 1),
+        UnitSpec::new("Out", AR, vec![c(0.0), u(2), u(5)], 0),
+    ];
+    units[2].special_index = 5;
+    let (mut controller, _nrt, mut world) = engine(Options {
+        output_channels: 2,
+        ..Options::default()
+    });
+    controller.add_synthdef(SynthDef {
+        name: "scalar".to_string(),
+        params: vec![],
+        units,
+    });
+    controller
+        .synth_new("scalar", ROOT_GROUP_ID, AddAction::Tail)
+        .unwrap();
+    let mut buf = [0.0f32; 2 * BLOCK];
+    world.fill_duplex(&mut buf, 2, &[], 0);
+    assert_eq!(buf.as_chunks::<2>().0, [[0.0, 0.6]; BLOCK]);
+}

@@ -483,7 +483,8 @@ impl SynthDef {
                                     .ok_or(BuildError::BadInputRef)?;
                                 match from.rate {
                                     Rate::Audio => InputSource::Audio(from.wire),
-                                    Rate::Control | Rate::Scalar => InputSource::Control(from.wire),
+                                    Rate::Control => InputSource::Control(from.wire),
+                                    Rate::Scalar => InputSource::Scalar(from.wire),
                                     Rate::Demand => {
                                         unreachable!("demand outputs are never wired")
                                     }

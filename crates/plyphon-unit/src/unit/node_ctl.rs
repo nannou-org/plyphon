@@ -180,9 +180,9 @@ impl Unit for WhenDone {
 /// (scsynth's `mFromUnit` is null), so the unit clears from the start; a parameter's source is its
 /// `Control` unit, which never finishes.
 fn build_when_done(ctx: &BuildContext<'_>, action: DoneAction) -> Result<BuiltUnit, BuildError> {
-    let constant = !matches!(
+    let constant = matches!(
         ctx.input_sources.first(),
-        Some(InputSource::Control(_) | InputSource::Audio(_) | InputSource::Demand(_))
+        None | Some(InputSource::Constant(_))
     );
     Ok(unit_spec(WhenDone {
         src: source_unit(ctx),
