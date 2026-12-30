@@ -1,6 +1,6 @@
 [package]
 name = "plyphon-dsp"
-version = "0.2.1"
+version = "0.2.2"
 description = "Shared DSP primitives for the plyphon engine: rates, RNG, wavetables, buses, buffers, and streams."
 authors.workspace = true
 edition.workspace = true
