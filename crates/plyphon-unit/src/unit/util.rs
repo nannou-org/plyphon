@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::error::BuildError;
 use crate::unit::io::sample_channel;
 use crate::unit::registry::{BuildContext, UnitDef};
-use crate::unit::{BuiltUnit, DoneAction, ProcessCtx, Unit, unit_spec};
+use crate::unit::{BuiltUnit, DoneAction, Inputs, ProcessCtx, Unit, unit_spec};
 use plyphon_dsp::math;
 use plyphon_dsp::ops;
 use plyphon_dsp::rate::Rate;
@@ -47,13 +47,75 @@ fn lag3ud_step(y1a: &mut f32, y1b: &mut f32, y1c: &mut f32, x: f32, b1u: f32, b1
     *y1c
 }
 
-/// `MulAdd.ar/kr(in, mul, add)`: `in * mul + add`, a fused scale-and-offset. `in` may be audio- or
-/// control-rate; `mul`/`add` are taken at control rate.
+/// Apply `f(sample, x)` to each sample of `out`, with `x` rising by `slope` per sample from `start`
+/// (scsynth's `CALCSLOPE` loops). Returns `x` one step past the last sample.
+///
+/// With `nova`, `x` steps as nova-simd's `slope_argument` does in its SSE build (x86-64): four lanes
+/// from `set_slope` (`start`, `start + slope`, `start + slope2`, `start + slope2 + slope` with
+/// `slope2 = slope + slope`), each stepped by `slope2 + slope2` every four samples.
+#[inline(always)]
+pub(crate) fn glide(
+    out: &mut [f32],
+    start: f32,
+    slope: f32,
+    nova: bool,
+    mut f: impl FnMut(f32, f32) -> f32,
+) -> f32 {
+    let mut x = start;
+    if nova {
+        let slope2 = slope + slope;
+        let mut lanes = [x, x + slope, x + slope2, x + slope2 + slope];
+        for chunk in out.as_chunks_mut::<4>().0 {
+            for (o, &x) in chunk.iter_mut().zip(&lanes) {
+                *o = f(*o, x);
+            }
+            lanes = lanes.map(|x| x + (slope2 + slope2));
+        }
+        return lanes[0];
+    }
+    for o in out {
+        *o = f(*o, x);
+        x += slope;
+    }
+    x
+}
+
+/// Apply `f(sample, x)` to each sample of `out`, with `x` input `i` at its own rate. A control input
+/// glides from `prev`, its value in the last block (scsynth's `ControlRateInput`, SIMD_Unit.hpp).
+#[inline(always)]
+fn apply_input(
+    ins: &Inputs<'_>,
+    i: usize,
+    prev: &mut f32,
+    slope_factor: f32,
+    out: &mut [f32],
+    mut f: impl FnMut(f32, f32) -> f32,
+) {
+    if ins.rate(i) == Rate::Audio {
+        for (o, &x) in out.iter_mut().zip(ins.audio(i)) {
+            *o = f(*o, x);
+        }
+        return;
+    }
+    let next = ins.control(i);
+    let start = core::mem::replace(prev, next);
+    let slope = if start == next {
+        0.0
+    } else {
+        (next - start) * slope_factor
+    };
+    glide(out, start, slope, out.len().is_multiple_of(16), f);
+}
+
+/// `MulAdd.ar/kr(in, mul, add)`: `in * mul + add`, a fused scale-and-offset. At audio rate, `mul` and
+/// `add` are read at their own rates, and glide across the block at control rate.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct MulAdd {
-    /// `0`/`1`: whether `in` is audio-rate.
-    in_audio: u32,
+    /// `0`/`1`: whether the unit and `in` are audio-rate.
+    audio: u32,
+    /// `mul` and `add` in the last block.
+    prev: [f32; 2],
 }
 
 impl MulAdd {
@@ -63,16 +125,28 @@ impl MulAdd {
 }
 
 impl Unit for MulAdd {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        self.prev = [Self::MUL, Self::ADD].map(|i| ctx.ins.control(i));
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
-        let mul = ctx.ins.control(Self::MUL);
-        let add = ctx.ins.control(Self::ADD);
+        let ins = ctx.ins;
         let out = ctx.outs.audio(0);
-        if self.in_audio != 0 {
-            for (o, &x) in out.iter_mut().zip(ctx.ins.audio(Self::IN)) {
-                *o = x * mul + add;
+        if self.audio != 0 {
+            let slope_factor = ctx.own.slope_factor as f32;
+            let [mul, add] = &mut self.prev;
+            if ins.rate(Self::MUL) != Rate::Audio && [*mul, ins.control(Self::MUL)] == [0.0; 2] {
+                // `next_0a`, `next_0k` and `next_0i` do not read `in`, which may not be finite.
+                out.fill(0.0);
+            } else {
+                out.copy_from_slice(ins.audio(Self::IN));
+                apply_input(&ins, Self::MUL, mul, slope_factor, out, |x, mul| x * mul);
             }
+            apply_input(&ins, Self::ADD, add, slope_factor, out, |x, add| x + add);
         } else {
-            out.fill(ctx.ins.control(Self::IN) * mul + add);
+            let [x, mul, add] = [Self::IN, Self::MUL, Self::ADD].map(|i| ins.control(i));
+            out.fill(x * mul + add);
         }
         DoneAction::Nothing
     }
@@ -84,7 +158,9 @@ pub struct MulAddCtor;
 impl UnitDef for MulAddCtor {
     fn build(&self, ctx: &BuildContext<'_>) -> Result<BuiltUnit, BuildError> {
         Ok(unit_spec(MulAdd {
-            in_audio: (ctx.input_rates.first() == Some(&Rate::Audio)) as u32,
+            audio: (ctx.rate == Rate::Audio && ctx.input_rates.first() == Some(&Rate::Audio))
+                as u32,
+            prev: [0.0; 2],
         }))
     }
 }
@@ -92,7 +168,7 @@ impl UnitDef for MulAddCtor {
 /// `Sum3.ar/kr(in0, in1, in2)` / `Sum4.ar/kr(in0, in1, in2, in3)`: the sum of its inputs. scsynth's
 /// SynthDef optimiser rewrites chains of additions into these, and `.sum`/`Mix` (and the class-library
 /// macros `DynKlank`/`DynKlang`, which expand to a summed `Ringz`/`SinOsc` bank) depend on them. Each
-/// input is read at its own rate.
+/// input is read at its own rate, and one at control rate glides across an audio-rate block.
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Sum {
@@ -100,16 +176,34 @@ pub struct Sum {
     count: u32,
     /// `0`/`1`: whether the unit runs at audio rate.
     audio: u32,
+    /// The last block's values of `in1` to `in3` (scsynth takes `in0` at audio rate).
+    prev: [f32; 3],
 }
 
 impl Unit for Sum {
+    fn init(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
+        for (k, prev) in (1..self.count as usize).zip(&mut self.prev) {
+            *prev = ctx.ins.control(k);
+        }
+        self.process(ctx)
+    }
+
     fn process(&mut self, ctx: &mut ProcessCtx<'_>) -> DoneAction {
         let n = self.count as usize;
         let ins = ctx.ins; // `Copy`; its slices are `'a`, so it coexists with the `&mut` output.
         if self.audio != 0 {
-            for (i, o) in ctx.outs.audio(0).iter_mut().enumerate() {
-                *o = (0..n).map(|k| sample_channel(&ins, k, i)).sum::<f32>();
+            // `(in0 + in1) + in2`, or `(in0 + in1) + (in2 + in3)` (nova-simd's `sum`).
+            let slope_factor = ctx.own.slope_factor as f32;
+            let out = ctx.outs.audio(0);
+            let [in1, in2, in3] = &mut self.prev;
+            apply_input(&ins, 2, in2, slope_factor, out, |_, x| x);
+            if n == 4 {
+                apply_input(&ins, 3, in3, slope_factor, out, |o, x| o + x);
             }
+            let mut in0 = 0..;
+            apply_input(&ins, 1, in1, slope_factor, out, |o, x| {
+                sample_channel(&ins, 0, in0.next().unwrap_or(0)) + x + o
+            });
         } else {
             *ctx.outs.control(0) = (0..n).map(|k| ins.control(k)).sum::<f32>();
         }
@@ -128,6 +222,7 @@ impl UnitDef for SumCtor {
         Ok(unit_spec(Sum {
             count: self.0,
             audio: (ctx.rate == Rate::Audio) as u32,
+            prev: [0.0; 3],
         }))
     }
 }
