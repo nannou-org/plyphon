@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/nannou-org/plyphon/compare/plyphon-unit-v0.3.0...plyphon-unit-v0.3.1) - 2026-12-30
+
+### Other
+
+- Keep a scalar unit's output scalar for its consumers
+- Glide control inputs across the block as scsynth does
+- Generate Saw and Pulse as scsynth does
+
 ## [0.3.0](https://github.com/nannou-org/plyphon/compare/plyphon-unit-v0.2.0...plyphon-unit-v0.3.0) - 2026-12-09
 
 ### Other
